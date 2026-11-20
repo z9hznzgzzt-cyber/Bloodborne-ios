@@ -3,6 +3,7 @@
 #import <GameController/GameController.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <simd/simd.h>
+#import <math.h>
 
 #import "SmokeCPU.h"
 #import "SmokeFile.h"
@@ -26,7 +27,10 @@
     BOOL _inFlight;
     BOOL _presented;
     UILabel *_controllerStatus;
-    NSString *_controllerName;
+    GCController *_diagnosticController;
+    NSMutableSet<NSString *> *_pressedPhysicalButtons;
+    BOOL _leftTriggerActive;
+    BOOL _rightTriggerActive;
     float _tint;
 }
 
@@ -45,7 +49,7 @@
     title.accessibilityTraits |= UIAccessibilityTraitHeader;
 
     UILabel *subtitle = [self labelWithStyle:UIFontTextStyleBody color:UIColor.secondaryLabelColor];
-    subtitle.text = @"Selecione o eboot.bin para verificar a leitura e a integridade do arquivo.";
+    subtitle.text = @"Use Ler pasta local após copiar a pasta game. Para testar só o binário, selecione eboot.bin.";
 
     _openFile = [self buttonWithTitle:@"Selecionar arquivo .bin" symbol:@"doc.badge.plus"
                               filled:YES action:@selector(openFile:)];
@@ -229,18 +233,18 @@
 
 - (void)openLocalFile:(UIButton *)sender {
     (void)sender;
-    if (_documentsURL != nil) {
-        for (NSString *relativePath in @[@"game/eboot.bin", @"eboot.bin"]) {
-            NSURL *fileURL = [_documentsURL URLByAppendingPathComponent:relativePath];
-            BOOL isDirectory = NO;
-            if ([NSFileManager.defaultManager fileExistsAtPath:fileURL.path isDirectory:&isDirectory] && !isDirectory) {
-                [self readFile:fileURL scope:nil];
-                return;
-            }
-        }
+    NSURL *game = [_documentsURL URLByAppendingPathComponent:@"game" isDirectory:YES];
+    if ([NSFileManager.defaultManager fileExistsAtPath:game.path]) {
+        [self verifyURL:game folder:YES external:NO];
+        return;
     }
-    _fileStatus.text = @"Coloque eboot.bin ou a pasta game em Arquivos → No Meu iPhone → Bloodborne.";
-    [self logEvent:@"Pasta local: eboot.bin ausente em Documents/game e Documents"];
+    NSURL *binary = [_documentsURL URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO];
+    if ([NSFileManager.defaultManager isReadableFileAtPath:binary.path]) {
+        [self verifyURL:binary folder:NO external:NO];
+        return;
+    }
+    _fileStatus.text = @"Coloque a pasta game em Arquivos → No Meu iPhone → Bloodborne.";
+    [self logEvent:@"Pasta local ausente | Documents/game"];
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
@@ -253,48 +257,76 @@
     NSURL *url = urls.firstObject;
     if (url == nil) return;
 
-    NSURL *fileURL = _selectingFolder ? [url URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO] : url;
-    if (!_selectingFolder && [fileURL.pathExtension caseInsensitiveCompare:@"bin"] != NSOrderedSame) {
+    if (!_selectingFolder && [url.pathExtension caseInsensitiveCompare:@"bin"] != NSOrderedSame) {
         _fileStatus.text = @"Selecione um arquivo com a extensão .bin.";
         [self logEvent:@"Seletor: extensão diferente de .bin"];
         return;
     }
-    [self readFile:fileURL scope:url];
+    [self verifyURL:url folder:_selectingFolder external:YES];
 }
 
-- (void)readFile:(NSURL *)fileURL scope:(NSURL *)scope {
+- (void)verifyURL:(NSURL *)url folder:(BOOL)folder external:(BOOL)external {
     _openFile.enabled = NO;
     _openFolder.enabled = NO;
     _openLocalFile.enabled = NO;
-    _fileStatus.text = @"Lendo arquivo…";
-    [self logEvent:scope ? @"Leitura pelo seletor iniciada" : @"Leitura da pasta local iniciada"];
+    _fileStatus.text = folder ? @"Verificando a pasta…" : @"Lendo arquivo…";
+    NSString *location = external ? url.lastPathComponent : [@"Documents/" stringByAppendingString:url.lastPathComponent];
+    [self logEvent:[NSString stringWithFormat:@"%@ | %@", folder ? @"Verificação da pasta" : @"Leitura do binário", location]];
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL accessed = [scope startAccessingSecurityScopedResource];
+        BOOL scoped = external && [url startAccessingSecurityScopedResource];
         NSError *coordinationError = nil;
         __block NSError *readError = nil;
         __block NSString *digest = nil;
         __block unsigned long long count = 0;
+        NSMutableArray<NSString *> *missing = [NSMutableArray array];
+        NSFileManager *files = NSFileManager.defaultManager;
         NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
-        [coordinator coordinateReadingItemAtURL:fileURL options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
-            NSError *accessorError = nil;
-            unsigned long long bytesRead = 0;
-            digest = SmokeReadFile(readURL, &bytesRead, &accessorError);
-            readError = accessorError;
-            count = bytesRead;
+        [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
+            NSURL *binary = readURL;
+            if (folder) {
+                binary = [readURL URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO];
+                BOOL isDirectory = NO;
+                if (![files fileExistsAtPath:binary.path isDirectory:&isDirectory] ||
+                    isDirectory || ![files isReadableFileAtPath:binary.path]) {
+                    [missing addObject:@"eboot.bin"];
+                }
+                for (NSString *name in @[@"dvdroot_ps4", @"sce_module", @"sce_sys"]) {
+                    NSURL *child = [readURL URLByAppendingPathComponent:name isDirectory:YES];
+                    if (![files fileExistsAtPath:child.path isDirectory:&isDirectory] ||
+                        !isDirectory || ![files isReadableFileAtPath:child.path]) {
+                        [missing addObject:name];
+                    }
+                }
+            }
+            if (missing.count == 0) {
+                unsigned long long bytesRead = 0;
+                NSError *error = nil;
+                digest = SmokeReadFile(binary, &bytesRead, &error);
+                readError = error;
+                count = bytesRead;
+            }
         }];
-        if (accessed) [scope stopAccessingSecurityScopedResource];
+        if (scoped) [url stopAccessingSecurityScopedResource];
 
         NSError *failure = coordinationError ?: readError;
-        BOOL success = digest != nil && failure == nil;
-        NSString *event = success
-            ? [NSString stringWithFormat:@"Leitura concluída | bytes=%llu", count]
-            : [NSString stringWithFormat:@"Falha na leitura | dominio=%@ | codigo=%ld",
-                                         failure.domain ?: @"indisponível", (long)failure.code];
-        NSString *status = success
-            ? [NSString stringWithFormat:@"%@\nLeitura concluída: %llu bytes\nSHA-256: %@",
-                                         fileURL.lastPathComponent, count, digest]
-            : [NSString stringWithFormat:@"Falha ao ler %@: %@",
-                                         fileURL.lastPathComponent, failure.localizedDescription ?: @"arquivo indisponível"];
+        NSString *event;
+        NSString *status;
+        if (missing.count != 0) {
+            NSString *list = [missing componentsJoinedByString:@", "];
+            event = [@"Pasta incompleta | ausente ou inacessível: " stringByAppendingString:list];
+            status = [@"Itens ausentes ou inacessíveis: " stringByAppendingString:list];
+        } else if (digest == nil || failure != nil || count == 0) {
+            event = [NSString stringWithFormat:@"Falha na leitura | dominio=%@ | codigo=%ld",
+                     failure.domain ?: @"indisponível", (long)failure.code];
+            status = [NSString stringWithFormat:@"Falha ao ler %@: %@", location,
+                      failure.localizedDescription ?: @"arquivo vazio ou indisponível"];
+        } else {
+            event = [NSString stringWithFormat:@"%@ | bytes=%llu",
+                     folder ? @"Estrutura da pasta validada" : @"Leitura concluída", count];
+            status = [NSString stringWithFormat:@"%@\n%@\nLeitura concluída: %llu bytes\nSHA-256: %@",
+                      location, folder ? @"Estrutura da pasta validada" : @"Binário verificado", count, digest];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             [self logEvent:event];
             self->_fileStatus.text = status;
@@ -326,9 +358,17 @@
     }
     GCExtendedGamepad *pad = controller.extendedGamepad;
     NSString *name = controller == nil ? nil : (controller.vendorName ?: @"Controle");
-    if (name != _controllerName && ![name isEqualToString:_controllerName]) {
-        _controllerName = name;
+    NSDictionary<NSString *, GCControllerButtonInput *> *physical = controller.physicalInputProfile.buttons;
+    if (controller != _diagnosticController) {
+        _diagnosticController = controller;
+        _pressedPhysicalButtons = [NSMutableSet set];
+        _leftTriggerActive = NO;
+        _rightTriggerActive = NO;
         [self logEvent:name ? [@"Controle conectado: " stringByAppendingString:name] : @"Controle desconectado"];
+        if (controller) {
+            NSArray *keys = [physical.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            [self logEvent:[@"Botões do perfil físico: " stringByAppendingString:[keys componentsJoinedByString:@", "]]];
+        }
     }
     if (pad == nil) {
         _controllerStatus.text = @"Conecte um controle para testar os comandos.";
@@ -348,13 +388,48 @@
     if (pad.rightThumbstickButton.isPressed) [buttons addObject:@"R3"];
     if (pad.buttonOptions.isPressed) [buttons addObject:@"Opções"];
 
+    GCControllerButtonInput *physicalLeft = physical[GCInputLeftTrigger];
+    GCControllerButtonInput *physicalRight = physical[GCInputRightTrigger];
+    BOOL leftPressed = pad.leftTrigger.isPressed || physicalLeft.isPressed;
+    BOOL rightPressed = pad.rightTrigger.isPressed || physicalRight.isPressed;
+    float leftValue = fmaxf(pad.leftTrigger.value, physicalLeft.value);
+    float rightValue = fmaxf(pad.rightTrigger.value, physicalRight.value);
+    BOOL leftActive = leftPressed || leftValue > 0.05f;
+    BOOL rightActive = rightPressed || rightValue > 0.05f;
+    if (leftActive) [buttons addObject:@"L2"];
+    if (rightActive) [buttons addObject:@"R2"];
+
+    if (leftActive && !_leftTriggerActive) {
+        [self logEvent:[NSString stringWithFormat:@"L2 | padrão=%.3f | físico=%.3f",
+                        pad.leftTrigger.value, physicalLeft.value]];
+    }
+    if (rightActive && !_rightTriggerActive) {
+        [self logEvent:[NSString stringWithFormat:@"R2 | padrão=%.3f | físico=%.3f",
+                        pad.rightTrigger.value, physicalRight.value]];
+    }
+    _leftTriggerActive = leftActive;
+    _rightTriggerActive = rightActive;
+
+    for (NSString *key in physical) {
+        GCControllerButtonInput *input = physical[key];
+        if (input.isPressed) {
+            if (![_pressedPhysicalButtons containsObject:key]) {
+                [_pressedPhysicalButtons addObject:key];
+                [self logEvent:[NSString stringWithFormat:@"Botão físico | %@ | valor=%.3f", key, input.value]];
+            }
+        } else {
+            [_pressedPhysicalButtons removeObject:key];
+        }
+    }
+
     float x = pad.leftThumbstick.xAxis.value;
     float y = pad.leftThumbstick.yAxis.value;
     NSString *status = [NSString stringWithFormat:
         @"%@ · %@\nEsquerdo %.2f / %.2f · Direito %.2f / %.2f\nL2 %.2f · R2 %.2f",
         name, buttons.count ? [buttons componentsJoinedByString:@" · "] : @"Nenhum botão pressionado",
         x, y, pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value,
-        pad.leftTrigger.value, pad.rightTrigger.value];
+        leftPressed && leftValue == 0.0f ? 1.0f : leftValue,
+        rightPressed && rightValue == 0.0f ? 1.0f : rightValue];
     if (![_controllerStatus.text isEqualToString:status]) _controllerStatus.text = status;
     return (vector_float2){x, y};
 }
