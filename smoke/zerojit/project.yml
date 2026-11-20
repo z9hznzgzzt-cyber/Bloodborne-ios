@@ -10,6 +10,7 @@ targets:
       - App.m
       - Frame.metal
       - SmokeCPU.c
+      - SmokeFile.m
       - ../../src/cpu/aot_dispatcher.c
       - ../../src/cpu/x64_zerojit_interp.c
       - ../../src/cpu/bbcpu_arm64_bridge.c
@@ -23,7 +24,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Bloodborne
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         MARKETING_VERSION: '1.0'
-        CURRENT_PROJECT_VERSION: '2'
+        CURRENT_PROJECT_VERSION: '3'
         TARGETED_DEVICE_FAMILY: '1,2'
         ARCHS: arm64
         CLANG_ENABLE_OBJC_ARC: YES
@@ -35,6 +36,7 @@ targets:
         OTHER_CFLAGS: '$(inherited) -fno-fast-math -Wno-comment'
     dependencies:
       - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
       - sdk: Metal.framework
       - sdk: MetalFX.framework
       - sdk: MetalKit.framework

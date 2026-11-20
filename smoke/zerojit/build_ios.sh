@@ -15,6 +15,10 @@ xcrun --sdk macosx clang -std=c17 -O2 -fno-fast-math -Wno-comment \
     -o "$build/host-smoke"
 "$build/host-smoke"
 
+xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
+    "$smoke/SmokeFile.m" "$smoke/SmokeFileTests.m" -o "$build/file-smoke"
+"$build/file-smoke"
+
 xcodegen generate --spec "$smoke/project.yml" --project "$smoke"
 xcodebuild -project "$smoke/ZeroJITSmoke.xcodeproj" -scheme ZeroJITSmoke \
     -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \

@@ -5,3 +5,5 @@
 O app **Bloodborne** inclui um alvo de diagnóstico para iOS ARM64 que executa uma função x86-64 sintética. O resultado esperado é `42`, com um despacho AOT e três passos no interpretador. O app usa o resultado para selecionar a cor de um quadro sintético e o apresenta via MetalFX temporal.
 
 No macOS com Xcode e XcodeGen, rode `bash smoke/zerojit/build_ios.sh`. No GitHub, o workflow **Zero-JIT smoke IPA** verifica a CPU no host, compila o app e disponibiliza `Bloodborne-unsigned.ipa` em Artifacts. O fixture traz apenas o shard sintético, o registro AOT e os bytes da função de teste.
+
+No iPhone, toque em **Abrir arquivo** para escolher um arquivo externo pelo app Arquivos. O diagnóstico lê o arquivo inteiro em blocos e exibe o total de bytes e o SHA-256. A seleção vale para essa leitura. Os dados escolhidos não são incorporados ao IPA.

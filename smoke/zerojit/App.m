@@ -1,9 +1,11 @@
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
 #import <MetalFX/MetalFX.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <simd/simd.h>
 
 #import "SmokeCPU.h"
+#import "SmokeFile.h"
 
 static float halton(NSUInteger index, NSUInteger base) {
     float value = 0;
@@ -23,11 +25,13 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     return [device newTextureWithDescriptor:descriptor];
 }
 
-@interface SmokeViewController : UIViewController <MTKViewDelegate>
+@interface SmokeViewController : UIViewController <MTKViewDelegate, UIDocumentPickerDelegate>
 @end
 
 @implementation SmokeViewController {
     UILabel *_status;
+    UILabel *_fileStatus;
+    UIButton *_openFile;
     NSString *_cpuStatus;
     id<MTLCommandQueue> _queue;
     id<MTLRenderPipelineState> _pipeline;
@@ -65,6 +69,32 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         [_status.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-16],
     ]];
 
+    _openFile = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *buttonStyle = [UIButtonConfiguration filledButtonConfiguration];
+    buttonStyle.title = @"Abrir arquivo";
+    _openFile.configuration = buttonStyle;
+    _openFile.translatesAutoresizingMaskIntoConstraints = NO;
+    [_openFile addTarget:self action:@selector(openFile:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_openFile];
+
+    _fileStatus = [[UILabel alloc] init];
+    _fileStatus.translatesAutoresizingMaskIntoConstraints = NO;
+    _fileStatus.numberOfLines = 0;
+    _fileStatus.lineBreakMode = NSLineBreakByCharWrapping;
+    _fileStatus.textColor = UIColor.whiteColor;
+    _fileStatus.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
+    _fileStatus.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+    _fileStatus.accessibilityIdentifier = @"file-status";
+    [self.view addSubview:_fileStatus];
+    [NSLayoutConstraint activateConstraints:@[
+        [_openFile.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
+        [_openFile.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16],
+        [_openFile.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [_fileStatus.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
+        [_fileStatus.trailingAnchor constraintEqualToAnchor:_status.trailingAnchor],
+        [_fileStatus.topAnchor constraintEqualToAnchor:_openFile.bottomAnchor constant:8],
+    ]];
+
     unsigned long long result = 0, fallbacks = 0;
     int cpuStatus = smoke_run_cpu(&result, &fallbacks);
     if (cpuStatus != 0) {
@@ -98,6 +128,49 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     _status.text = [_cpuStatus stringByAppendingString:@"\nAguardando apresentação do MetalFX…"];
     metal.delegate = self;
     metal.paused = NO;
+}
+
+- (void)openFile:(UIButton *)sender {
+    (void)sender;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *url = urls.firstObject;
+    if (url == nil) return;
+
+    _openFile.enabled = NO;
+    _fileStatus.text = @"Lendo arquivo…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL accessed = [url startAccessingSecurityScopedResource];
+        NSError *coordinationError = nil;
+        __block NSError *readError = nil;
+        __block NSString *digest = nil;
+        __block unsigned long long count = 0;
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
+            NSError *accessorError = nil;
+            unsigned long long bytesRead = 0;
+            digest = SmokeReadFile(readURL, &bytesRead, &accessorError);
+            readError = accessorError;
+            count = bytesRead;
+        }];
+        if (accessed) [url stopAccessingSecurityScopedResource];
+
+        NSString *status = digest && coordinationError == nil
+            ? [NSString stringWithFormat:@"%@\nLeitura concluída: %llu bytes\nSHA-256: %@",
+                                         url.lastPathComponent, count, digest]
+            : [NSString stringWithFormat:@"Falha de leitura: %@",
+                                         (coordinationError ?: readError).localizedDescription ?: @"arquivo indisponível"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_fileStatus.text = status;
+            self->_openFile.enabled = YES;
+        });
+    });
 }
 
 - (void)fail:(NSString *)reason view:(MTKView *)view {
