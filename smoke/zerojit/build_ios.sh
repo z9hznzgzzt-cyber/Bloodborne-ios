@@ -16,7 +16,7 @@ xcrun --sdk macosx clang -std=c17 -O2 -fno-fast-math -Wno-comment \
 "$build/host-smoke"
 
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
-    "$smoke/SmokeFile.m" "$smoke/SmokeFileTests.m" -o "$build/file-smoke"
+    "$smoke/SmokeFile.m" "$smoke/SmokeLog.m" "$smoke/SmokeFileTests.m" -o "$build/file-smoke"
 "$build/file-smoke"
 
 xcodegen generate --spec "$smoke/project.yml" --project "$smoke"
@@ -28,6 +28,8 @@ xcodebuild -project "$smoke/ZeroJITSmoke.xcodeproj" -scheme ZeroJITSmoke \
 app="$build/xcode/Build/Products/Release-iphoneos/ZeroJITSmoke.app"
 test -s "$app/ZeroJITSmoke"
 test -s "$app/default.metallib"
+test "$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$app/Info.plist")" = true
+test "$(/usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$app/Info.plist")" = true
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")" = Bloodborne
 test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")" = '17.0'
 test "$(xcrun lipo -archs "$app/ZeroJITSmoke")" = arm64

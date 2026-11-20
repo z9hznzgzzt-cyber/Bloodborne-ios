@@ -1,4 +1,5 @@
 #import "SmokeFile.h"
+#import "SmokeLog.h"
 
 static BOOL CheckFile(NSURL *url, NSUInteger length, NSString *expected) {
     NSError *error = nil;
@@ -27,9 +28,17 @@ int main(void) {
         unsigned long long bytes = 0;
         passed = passed && SmokeReadFile([folder URLByAppendingPathComponent:@"missing.bin"], &bytes, &error) == nil
                         && error != nil;
+        NSURL *log = [folder URLByAppendingPathComponent:@"Diagnostico.log"];
+        passed = passed && SmokeAppendLog(log, @"Primeira leitura", &error)
+                        && SmokeAppendLog(log, @"Segunda leitura", &error);
+        NSString *logText = [NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:&error];
+        NSRange first = [logText rangeOfString:@"Primeira leitura"];
+        NSRange second = [logText rangeOfString:@"Segunda leitura"];
+        passed = passed && logText != nil && first.location != NSNotFound
+                        && second.location != NSNotFound && second.location > first.location;
         [manager removeItemAtURL:folder error:NULL];
         if (!passed) return 1;
-        NSLog(@"External file smoke: empty file, multi-block SHA-256 and missing file passed.");
+        NSLog(@"External file smoke: empty file, multi-block SHA-256 missing file and append-only log passed.");
         return 0;
     }
 }

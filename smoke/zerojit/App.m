@@ -6,6 +6,7 @@
 
 #import "SmokeCPU.h"
 #import "SmokeFile.h"
+#import "SmokeLog.h"
 
 static float halton(NSUInteger index, NSUInteger base) {
     float value = 0;
@@ -32,6 +33,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     UILabel *_status;
     UILabel *_fileStatus;
     UIButton *_openFile;
+    NSURL *_logURL;
     NSString *_cpuStatus;
     id<MTLCommandQueue> _queue;
     id<MTLRenderPipelineState> _pipeline;
@@ -45,6 +47,12 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
+                                                           inDomains:NSUserDomainMask].firstObject;
+    _logURL = [documents URLByAppendingPathComponent:@"Diagnostico.log"];
+    [self logEvent:[NSString stringWithFormat:@"App aberto | build=%@ | iOS=%@",
+                   [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
+                   UIDevice.currentDevice.systemVersion]];
     self.view.backgroundColor = UIColor.blackColor;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     MTKView *metal = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
@@ -77,6 +85,14 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     [_openFile addTarget:self action:@selector(openFile:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_openFile];
 
+    UIButton *shareLog = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *shareStyle = [UIButtonConfiguration filledButtonConfiguration];
+    shareStyle.title = @"Compartilhar log";
+    shareLog.configuration = shareStyle;
+    shareLog.translatesAutoresizingMaskIntoConstraints = NO;
+    [shareLog addTarget:self action:@selector(shareLog:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:shareLog];
+
     _fileStatus = [[UILabel alloc] init];
     _fileStatus.translatesAutoresizingMaskIntoConstraints = NO;
     _fileStatus.numberOfLines = 0;
@@ -90,6 +106,10 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         [_openFile.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
         [_openFile.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16],
         [_openFile.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [shareLog.leadingAnchor constraintEqualToAnchor:_openFile.trailingAnchor constant:8],
+        [shareLog.centerYAnchor constraintEqualToAnchor:_openFile.centerYAnchor],
+        [shareLog.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [shareLog.trailingAnchor constraintLessThanOrEqualToAnchor:_status.trailingAnchor],
         [_fileStatus.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
         [_fileStatus.trailingAnchor constraintEqualToAnchor:_status.trailingAnchor],
         [_fileStatus.topAnchor constraintEqualToAnchor:_openFile.bottomAnchor constant:8],
@@ -97,6 +117,8 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
 
     unsigned long long result = 0, fallbacks = 0;
     int cpuStatus = smoke_run_cpu(&result, &fallbacks);
+    [self logEvent:[NSString stringWithFormat:@"CPU | status=%d | resultado=%llu | interpretador=%llu",
+                   cpuStatus, result, fallbacks]];
     if (cpuStatus != 0) {
         _status.text = [NSString stringWithFormat:@"CPU falhou (%d)", cpuStatus];
         return;
@@ -104,6 +126,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     _cpuStatus = [NSString stringWithFormat:@"CPU: %llu · interpretador: %llu passos", result, fallbacks];
     _tint = (float)result / 64.0f;
     if (device == nil || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) {
+        [self logEvent:@"MetalFX temporal indisponível"];
         _status.text = [_cpuStatus stringByAppendingString:@"\nMetalFX temporal indisponível neste dispositivo"];
         return;
     }
@@ -126,8 +149,36 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         return;
     }
     _status.text = [_cpuStatus stringByAppendingString:@"\nAguardando apresentação do MetalFX…"];
+    [self logEvent:@"Metal preparado; aguardando o primeiro quadro"];
     metal.delegate = self;
     metal.paused = NO;
+}
+
+- (void)logEvent:(NSString *)event {
+    NSError *error = nil;
+    if (_logURL == nil || !SmokeAppendLog(_logURL, event, &error)) {
+        NSLog(@"Falha ao gravar diagnóstico: %@", error);
+    }
+}
+
+- (void)shareLog:(UIButton *)sender {
+    if (_logURL == nil || ![NSFileManager.defaultManager fileExistsAtPath:_logURL.path]) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Log indisponível"
+            message:@"O app ainda não conseguiu salvar o diagnóstico." preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[_logURL]
+                                                                       applicationActivities:nil];
+    share.popoverPresentationController.sourceView = sender;
+    share.popoverPresentationController.sourceRect = sender.bounds;
+    [self presentViewController:share animated:YES completion:nil];
+}
+
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    [self logEvent:@"iOS sinalizou pressão de memória"];
 }
 
 - (void)openFile:(UIButton *)sender {
@@ -145,6 +196,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
 
     _openFile.enabled = NO;
     _fileStatus.text = @"Lendo arquivo…";
+    [self logEvent:@"Leitura externa iniciada"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL accessed = [url startAccessingSecurityScopedResource];
         NSError *coordinationError = nil;
@@ -161,12 +213,19 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         }];
         if (accessed) [url stopAccessingSecurityScopedResource];
 
-        NSString *status = digest && coordinationError == nil
+        NSError *failure = coordinationError ?: readError;
+        BOOL success = digest != nil && failure == nil;
+        NSString *event = success
+            ? [NSString stringWithFormat:@"Leitura externa concluída | bytes=%llu", count]
+            : [NSString stringWithFormat:@"Falha na leitura externa | dominio=%@ | codigo=%ld",
+                                         failure.domain ?: @"indisponível", (long)failure.code];
+        NSString *status = success
             ? [NSString stringWithFormat:@"%@\nLeitura concluída: %llu bytes\nSHA-256: %@",
                                          url.lastPathComponent, count, digest]
             : [NSString stringWithFormat:@"Falha de leitura: %@",
-                                         (coordinationError ?: readError).localizedDescription ?: @"arquivo indisponível"];
+                                         failure.localizedDescription ?: @"arquivo indisponível"];
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self logEvent:event];
             self->_fileStatus.text = status;
             self->_openFile.enabled = YES;
         });
@@ -175,6 +234,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
 
 - (void)fail:(NSString *)reason view:(MTKView *)view {
     view.paused = YES;
+    [self logEvent:[@"Falha gráfica | " stringByAppendingString:reason]];
     _status.text = [NSString stringWithFormat:@"%@\n%@", _cpuStatus, reason];
 }
 
@@ -271,6 +331,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (view.paused || self->_presented) return;
                 self->_presented = YES;
+                [self logEvent:@"MetalFX temporal: quadro apresentado"];
                 self->_status.text = [self->_cpuStatus stringByAppendingString:@"\nMetalFX temporal: quadro apresentado"];
             });
         }];
