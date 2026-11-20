@@ -1,0 +1,91 @@
+{
+  "source_binary": "synthetic.fself",
+  "file_size_bytes": 1280,
+  "container_format": "FSELF_ELF64",
+  "elf_type": "0xfe10",
+  "machine": 62,
+  "entry_rva": "0x40",
+  "dt_init_rva": "0x0",
+  "dt_fini_rva": "0x0",
+  "main_rva": null,
+  "tls": {
+    "vaddr": "0x10000",
+    "filesz": 0,
+    "memsz": 1872,
+    "memsz_hex": "0x750"
+  },
+  "global_constructors": {
+    "init_array_count": 0,
+    "ctors_start_rva": null,
+    "ctors_end_rva": null,
+    "ctors_count": 0,
+    "total_global_constructors": 0,
+    "first_16_executed_rvas": []
+  },
+  "segments": [
+    {
+      "index": 0,
+      "p_type": "0x1",
+      "p_flags": "0x5",
+      "vaddr": "0x0",
+      "filesz": 320,
+      "memsz": 320,
+      "align": "0x4000"
+    },
+    {
+      "index": 1,
+      "p_type": "0x1",
+      "p_flags": "0x6",
+      "vaddr": "0x10000",
+      "filesz": 32,
+      "memsz": 256,
+      "align": "0x4000"
+    },
+    {
+      "index": 2,
+      "p_type": "0x7",
+      "p_flags": "0x4",
+      "vaddr": "0x10000",
+      "filesz": 0,
+      "memsz": 1872,
+      "align": "0x10"
+    },
+    {
+      "index": 3,
+      "p_type": "0x6474e550",
+      "p_flags": "0x4",
+      "vaddr": "0x12c",
+      "filesz": 20,
+      "memsz": 20,
+      "align": "0x4"
+    }
+  ],
+  "function_catalog": {
+    "eh_frame_hdr_rva": "0x12c",
+    "eh_frame_rva": "0x100",
+    "total_cies": 1,
+    "total_raw_fdes": 1,
+    "eh_frame_functions": 1,
+    "call_discovered_helpers": 0,
+    "plt_stubs": 0,
+    "total_cataloged_functions": 1,
+    "total_cataloged_code_bytes": 10
+  },
+  "aot_lift_summary": {
+    "functions_emitted": 1,
+    "boot_main_tree_functions": 1,
+    "boot_ctor_tree_functions": 0,
+    "shards_emitted": 1,
+    "shard_files": [
+      "aot_shard_000.c"
+    ],
+    "registry_file": "aot_registry_gen.c",
+    "total_instructions_decoded": 4,
+    "natively_lifted_instructions": 3,
+    "fallback_trap_instructions": 1,
+    "instruction_lift_coverage_pct": 75.0,
+    "top_fallback_mnemonics": {
+      "op_fd": 1
+    }
+  }
+}

@@ -1,0 +1,239 @@
+#import <UIKit/UIKit.h>
+#import <MetalKit/MetalKit.h>
+#import <MetalFX/MetalFX.h>
+#import <simd/simd.h>
+
+#import "SmokeCPU.h"
+
+static float halton(NSUInteger index, NSUInteger base) {
+    float value = 0;
+    for (float factor = 1.0f; index != 0; index /= base) {
+        factor /= (float)base;
+        value += factor * (float)(index % base);
+    }
+    return value;
+}
+
+static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
+                                 NSUInteger width, NSUInteger height, MTLTextureUsage usage) {
+    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = usage;
+    return [device newTextureWithDescriptor:descriptor];
+}
+
+@interface SmokeViewController : UIViewController <MTKViewDelegate>
+@end
+
+@implementation SmokeViewController {
+    UILabel *_status;
+    NSString *_cpuStatus;
+    id<MTLCommandQueue> _queue;
+    id<MTLRenderPipelineState> _pipeline;
+    id<MTLFXTemporalScaler> _scaler;
+    id<MTLTexture> _color, _motion, _depth, _scaled;
+    BOOL _inFlight;
+    BOOL _presented;
+    NSUInteger _frame;
+    float _tint;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    MTKView *metal = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
+    metal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    metal.paused = YES;
+    metal.preferredFramesPerSecond = 30;
+    metal.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+    metal.framebufferOnly = NO;
+    [self.view addSubview:metal];
+
+    _status = [[UILabel alloc] init];
+    _status.translatesAutoresizingMaskIntoConstraints = NO;
+    _status.numberOfLines = 0;
+    _status.textColor = UIColor.whiteColor;
+    _status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
+    _status.accessibilityIdentifier = @"smoke-status";
+    _status.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightMedium];
+    [self.view addSubview:_status];
+    [NSLayoutConstraint activateConstraints:@[
+        [_status.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
+        [_status.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+        [_status.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-16],
+    ]];
+
+    unsigned long long result = 0, fallbacks = 0;
+    int cpuStatus = smoke_run_cpu(&result, &fallbacks);
+    if (cpuStatus != 0) {
+        _status.text = [NSString stringWithFormat:@"CPU falhou (%d)", cpuStatus];
+        return;
+    }
+    _cpuStatus = [NSString stringWithFormat:@"CPU: %llu · interpretador: %llu passos", result, fallbacks];
+    _tint = (float)result / 64.0f;
+    if (device == nil || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) {
+        _status.text = [_cpuStatus stringByAppendingString:@"\nMetalFX temporal indisponível neste dispositivo"];
+        return;
+    }
+
+    _queue = [device newCommandQueue];
+    id<MTLLibrary> library = [device newDefaultLibrary];
+    MTLRenderPipelineDescriptor *pipeline = [[MTLRenderPipelineDescriptor alloc] init];
+    pipeline.vertexFunction = [library newFunctionWithName:@"smoke_vertex"];
+    pipeline.fragmentFunction = [library newFunctionWithName:@"smoke_fragment"];
+    pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pipeline.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
+    pipeline.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    NSError *error = nil;
+    if (_queue && pipeline.vertexFunction && pipeline.fragmentFunction) {
+        _pipeline = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+    }
+    if (_pipeline == nil) {
+        [self fail:[NSString stringWithFormat:@"Pipeline Metal: %@", error.localizedDescription ?: @"indisponível"]
+             view:metal];
+        return;
+    }
+    _status.text = [_cpuStatus stringByAppendingString:@"\nAguardando apresentação do MetalFX…"];
+    metal.delegate = self;
+    metal.paused = NO;
+}
+
+- (void)fail:(NSString *)reason view:(MTKView *)view {
+    view.paused = YES;
+    _status.text = [NSString stringWithFormat:@"%@\n%@", _cpuStatus, reason];
+}
+
+- (BOOL)configureForDrawable:(id<MTLTexture>)texture device:(id<MTLDevice>)device {
+    if (_scaler && _scaled.width == texture.width && _scaled.height == texture.height) return YES;
+    MTLFXTemporalScalerDescriptor *d = [[MTLFXTemporalScalerDescriptor alloc] init];
+    d.outputWidth = texture.width;
+    d.outputHeight = texture.height;
+    d.inputWidth = (texture.width + 1) / 2;
+    d.inputHeight = (texture.height + 1) / 2;
+    d.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+    d.outputTextureFormat = texture.pixelFormat;
+    d.depthTextureFormat = MTLPixelFormatDepth32Float;
+    d.motionTextureFormat = MTLPixelFormatRG16Float;
+    d.autoExposureEnabled = YES;
+    _scaler = [d newTemporalScalerWithDevice:device];
+    if (_scaler == nil) return NO;
+
+    _color = makeTexture(device, d.colorTextureFormat, d.inputWidth, d.inputHeight,
+                         _scaler.colorTextureUsage | MTLTextureUsageRenderTarget);
+    _motion = makeTexture(device, d.motionTextureFormat, d.inputWidth, d.inputHeight,
+                          _scaler.motionTextureUsage | MTLTextureUsageRenderTarget);
+    _depth = makeTexture(device, d.depthTextureFormat, d.inputWidth, d.inputHeight,
+                         _scaler.depthTextureUsage | MTLTextureUsageRenderTarget);
+    _scaled = makeTexture(device, d.outputTextureFormat, d.outputWidth, d.outputHeight,
+                          _scaler.outputTextureUsage);
+    _scaler.colorTexture = _color;
+    _scaler.motionTexture = _motion;
+    _scaler.depthTexture = _depth;
+    _scaler.outputTexture = _scaled;
+    _scaler.inputContentWidth = d.inputWidth;
+    _scaler.inputContentHeight = d.inputHeight;
+    _scaler.preExposure = 1.0f;
+    _scaler.motionVectorScaleX = 1.0f;
+    _scaler.motionVectorScaleY = 1.0f;
+    _frame = 0;
+    return _color && _motion && _depth && _scaled;
+}
+
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
+    (void)view;
+    (void)size; // Recreate the scaler from the next drawable's actual pixel dimensions.
+}
+
+- (void)drawInMTKView:(MTKView *)view {
+    if (_inFlight) return;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (drawable == nil || drawable.texture.width < 2 || drawable.texture.height < 2) return;
+    if (![self configureForDrawable:drawable.texture device:view.device]) {
+        [self fail:@"Falha ao criar as texturas ou o scaler temporal" view:view];
+        return;
+    }
+
+    id<MTLCommandBuffer> commands = [_queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = _color;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[1].texture = _motion;
+    pass.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    pass.depthAttachment.texture = _depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.clearDepth = 1.0;
+    id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+    if (render == nil) {
+        [self fail:@"Falha ao abrir o encoder Metal" view:view];
+        return;
+    }
+    NSUInteger sample = _frame % 8 + 1;
+    vector_float4 frame = {halton(sample, 2) - 0.5f, halton(sample, 3) - 0.5f, _tint, 0};
+    [render setRenderPipelineState:_pipeline];
+    [render setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+
+    _scaler.jitterOffsetX = frame.x;
+    _scaler.jitterOffsetY = frame.y;
+    _scaler.reset = _frame == 0;
+    [_scaler encodeToCommandBuffer:commands];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (blit == nil) {
+        [self fail:@"Falha ao abrir o encoder de cópia" view:view];
+        return;
+    }
+    [blit copyFromTexture:_scaled sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(_scaled.width, _scaled.height, 1) toTexture:drawable.texture
+          destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    if (!_presented) {
+        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+            if (presented.presentedTime <= 0) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (view.paused || self->_presented) return;
+                self->_presented = YES;
+                self->_status.text = [self->_cpuStatus stringByAppendingString:@"\nMetalFX temporal: quadro apresentado"];
+            });
+        }];
+    }
+    _inFlight = YES;
+    ++_frame;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_inFlight = NO;
+            if (completed.status != MTLCommandBufferStatusCompleted) {
+                [self fail:completed.error.localizedDescription ?: @"Falha na fila Metal" view:view];
+            }
+        });
+    }];
+    [commands presentDrawable:drawable];
+    [commands commit];
+}
+@end
+
+@interface SmokeAppDelegate : UIResponder <UIApplicationDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@end
+
+@implementation SmokeAppDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+    (void)application;
+    (void)options;
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window.rootViewController = [[SmokeViewController alloc] init];
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass(SmokeAppDelegate.class));
+    }
+}
