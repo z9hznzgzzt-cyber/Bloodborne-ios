@@ -1,30 +1,12 @@
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
-#import <MetalFX/MetalFX.h>
+#import <GameController/GameController.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <simd/simd.h>
 
 #import "SmokeCPU.h"
 #import "SmokeFile.h"
 #import "SmokeLog.h"
-
-static float halton(NSUInteger index, NSUInteger base) {
-    float value = 0;
-    for (float factor = 1.0f; index != 0; index /= base) {
-        factor /= (float)base;
-        value += factor * (float)(index % base);
-    }
-    return value;
-}
-
-static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
-                                 NSUInteger width, NSUInteger height, MTLTextureUsage usage) {
-    MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-        width:width height:height mipmapped:NO];
-    descriptor.storageMode = MTLStorageModePrivate;
-    descriptor.usage = usage;
-    return [device newTextureWithDescriptor:descriptor];
-}
 
 @interface SmokeViewController : UIViewController <MTKViewDelegate, UIDocumentPickerDelegate>
 @end
@@ -41,11 +23,10 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     NSString *_cpuStatus;
     id<MTLCommandQueue> _queue;
     id<MTLRenderPipelineState> _pipeline;
-    id<MTLFXTemporalScaler> _scaler;
-    id<MTLTexture> _color, _motion, _depth, _scaled;
     BOOL _inFlight;
     BOOL _presented;
-    NSUInteger _frame;
+    UILabel *_controllerStatus;
+    NSString *_controllerName;
     float _tint;
 }
 
@@ -87,17 +68,22 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     metal.paused = YES;
     metal.preferredFramesPerSecond = 30;
     metal.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-    metal.framebufferOnly = NO;
+    metal.autoResizeDrawable = NO;
+    metal.drawableSize = CGSizeMake(1280, 720);
     metal.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
     metal.layer.cornerRadius = 12.0;
     metal.clipsToBounds = YES;
-    [metal.heightAnchor constraintEqualToConstant:112].active = YES;
+    [metal.heightAnchor constraintEqualToAnchor:metal.widthAnchor multiplier:9.0 / 16.0].active = YES;
+
+    _controllerStatus = [self labelWithStyle:UIFontTextStyleFootnote color:UIColor.secondaryLabelColor];
+    _controllerStatus.text = @"Conecte um controle para testar os comandos.";
+    _controllerStatus.accessibilityIdentifier = @"controller-status";
 
     UIButton *shareLog = [self buttonWithTitle:@"Compartilhar log" symbol:@"square.and.arrow.up"
                                         filled:NO action:@selector(shareLog:)];
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
         title, subtitle, _openFile, _openFolder, _openLocalFile, _fileStatus,
-        diagnostics, _status, metal, shareLog
+        diagnostics, _status, metal, _controllerStatus, shareLog
     ]];
     content.axis = UILayoutConstraintAxisVertical;
     content.spacing = 10.0;
@@ -139,9 +125,8 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     }
     _cpuStatus = [NSString stringWithFormat:@"CPU: %llu · interpretador: %llu passos", result, fallbacks];
     _tint = (float)result / 64.0f;
-    if (device == nil || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) {
-        [self logEvent:@"MetalFX temporal indisponível"];
-        _status.text = [_cpuStatus stringByAppendingString:@"\nMetalFX temporal indisponível neste dispositivo"];
+    if (device == nil) {
+        [self fail:@"Metal indisponível neste dispositivo" view:metal];
         return;
     }
 
@@ -151,8 +136,6 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     pipeline.vertexFunction = [library newFunctionWithName:@"smoke_vertex"];
     pipeline.fragmentFunction = [library newFunctionWithName:@"smoke_fragment"];
     pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    pipeline.colorAttachments[1].pixelFormat = MTLPixelFormatRG16Float;
-    pipeline.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     NSError *error = nil;
     if (_queue && pipeline.vertexFunction && pipeline.fragmentFunction) {
         _pipeline = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
@@ -162,8 +145,8 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
              view:metal];
         return;
     }
-    _status.text = [_cpuStatus stringByAppendingString:@"\nAguardando apresentação do MetalFX…"];
-    [self logEvent:@"Metal preparado; aguardando o primeiro quadro"];
+    _status.text = [_cpuStatus stringByAppendingString:@"\nAguardando o primeiro quadro em 720p…"];
+    [self logEvent:@"Metal preparado | 1280 x 720 | limite: 30 FPS | MetalFX desligado"];
     metal.delegate = self;
     metal.paused = NO;
 }
@@ -276,7 +259,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         [self logEvent:@"Seletor: extensão diferente de .bin"];
         return;
     }
-    [self readFile:fileURL scope:_selectingFolder ? url : nil];
+    [self readFile:fileURL scope:url];
 }
 
 - (void)readFile:(NSURL *)fileURL scope:(NSURL *)scope {
@@ -328,106 +311,85 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     _status.text = [NSString stringWithFormat:@"%@\n%@", _cpuStatus, reason];
 }
 
-- (BOOL)configureForDrawable:(id<MTLTexture>)texture device:(id<MTLDevice>)device {
-    if (_scaler && _scaled.width == texture.width && _scaled.height == texture.height) return YES;
-    MTLFXTemporalScalerDescriptor *d = [[MTLFXTemporalScalerDescriptor alloc] init];
-    d.outputWidth = texture.width;
-    d.outputHeight = texture.height;
-    d.inputWidth = (texture.width + 1) / 2;
-    d.inputHeight = (texture.height + 1) / 2;
-    d.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
-    d.outputTextureFormat = texture.pixelFormat;
-    d.depthTextureFormat = MTLPixelFormatDepth32Float;
-    d.motionTextureFormat = MTLPixelFormatRG16Float;
-    d.autoExposureEnabled = YES;
-    _scaler = [d newTemporalScalerWithDevice:device];
-    if (_scaler == nil) return NO;
-
-    _color = makeTexture(device, d.colorTextureFormat, d.inputWidth, d.inputHeight,
-                         _scaler.colorTextureUsage | MTLTextureUsageRenderTarget);
-    _motion = makeTexture(device, d.motionTextureFormat, d.inputWidth, d.inputHeight,
-                          _scaler.motionTextureUsage | MTLTextureUsageRenderTarget);
-    _depth = makeTexture(device, d.depthTextureFormat, d.inputWidth, d.inputHeight,
-                         _scaler.depthTextureUsage | MTLTextureUsageRenderTarget);
-    _scaled = makeTexture(device, d.outputTextureFormat, d.outputWidth, d.outputHeight,
-                          _scaler.outputTextureUsage);
-    _scaler.colorTexture = _color;
-    _scaler.motionTexture = _motion;
-    _scaler.depthTexture = _depth;
-    _scaler.outputTexture = _scaled;
-    _scaler.inputContentWidth = d.inputWidth;
-    _scaler.inputContentHeight = d.inputHeight;
-    _scaler.preExposure = 1.0f;
-    _scaler.motionVectorScaleX = 1.0f;
-    _scaler.motionVectorScaleY = 1.0f;
-    _frame = 0;
-    return _color && _motion && _depth && _scaled;
-}
-
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
     (void)view;
-    (void)size; // Recreate the scaler from the next drawable's actual pixel dimensions.
+    (void)size;
+}
+
+- (vector_float2)readController {
+    GCController *controller = nil;
+    for (GCController *candidate in GCController.controllers) {
+        if (candidate.extendedGamepad != nil) {
+            controller = candidate;
+            break;
+        }
+    }
+    GCExtendedGamepad *pad = controller.extendedGamepad;
+    NSString *name = controller == nil ? nil : (controller.vendorName ?: @"Controle");
+    if (name != _controllerName && ![name isEqualToString:_controllerName]) {
+        _controllerName = name;
+        [self logEvent:name ? [@"Controle conectado: " stringByAppendingString:name] : @"Controle desconectado"];
+    }
+    if (pad == nil) {
+        _controllerStatus.text = @"Conecte um controle para testar os comandos.";
+        return (vector_float2){0.0f, 0.0f};
+    }
+
+    NSMutableArray<NSString *> *buttons = [NSMutableArray array];
+    NSArray<GCControllerButtonInput *> *inputs = @[
+        pad.buttonA, pad.buttonB, pad.buttonX, pad.buttonY, pad.leftShoulder,
+        pad.rightShoulder, pad.dpad.up, pad.dpad.down, pad.dpad.left, pad.dpad.right, pad.buttonMenu
+    ];
+    NSArray<NSString *> *names = @[@"A", @"B", @"X", @"Y", @"L1", @"R1", @"↑", @"↓", @"←", @"→", @"Menu"];
+    for (NSUInteger index = 0; index < inputs.count; ++index) {
+        if (inputs[index].isPressed) [buttons addObject:names[index]];
+    }
+    if (pad.leftThumbstickButton.isPressed) [buttons addObject:@"L3"];
+    if (pad.rightThumbstickButton.isPressed) [buttons addObject:@"R3"];
+    if (pad.buttonOptions.isPressed) [buttons addObject:@"Opções"];
+
+    float x = pad.leftThumbstick.xAxis.value;
+    float y = pad.leftThumbstick.yAxis.value;
+    NSString *status = [NSString stringWithFormat:
+        @"%@ · %@\nEsquerdo %.2f / %.2f · Direito %.2f / %.2f\nL2 %.2f · R2 %.2f",
+        name, buttons.count ? [buttons componentsJoinedByString:@" · "] : @"Nenhum botão pressionado",
+        x, y, pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value,
+        pad.leftTrigger.value, pad.rightTrigger.value];
+    if (![_controllerStatus.text isEqualToString:status]) _controllerStatus.text = status;
+    return (vector_float2){x, y};
 }
 
 - (void)drawInMTKView:(MTKView *)view {
     if (_inFlight) return;
+    vector_float2 stick = [self readController];
+    MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
     id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (drawable == nil || drawable.texture.width < 2 || drawable.texture.height < 2) return;
-    if (![self configureForDrawable:drawable.texture device:view.device]) {
-        [self fail:@"Falha ao criar as texturas ou o scaler temporal" view:view];
-        return;
-    }
+    if (pass == nil || drawable == nil) return;
 
     id<MTLCommandBuffer> commands = [_queue commandBuffer];
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = _color;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[1].texture = _motion;
-    pass.colorAttachments[1].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
-    pass.depthAttachment.texture = _depth;
-    pass.depthAttachment.loadAction = MTLLoadActionClear;
-    pass.depthAttachment.storeAction = MTLStoreActionStore;
-    pass.depthAttachment.clearDepth = 1.0;
     id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
     if (render == nil) {
         [self fail:@"Falha ao abrir o encoder Metal" view:view];
         return;
     }
-    NSUInteger sample = _frame % 8 + 1;
-    vector_float4 frame = {halton(sample, 2) - 0.5f, halton(sample, 3) - 0.5f, _tint, 0};
+    vector_float4 frame = {stick.x * 160.0f, -stick.y * 90.0f, _tint, 0.0f};
     [render setRenderPipelineState:_pipeline];
     [render setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
     [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [render endEncoding];
 
-    _scaler.jitterOffsetX = frame.x;
-    _scaler.jitterOffsetY = frame.y;
-    _scaler.reset = _frame == 0;
-    [_scaler encodeToCommandBuffer:commands];
-    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-    if (blit == nil) {
-        [self fail:@"Falha ao abrir o encoder de cópia" view:view];
-        return;
-    }
-    [blit copyFromTexture:_scaled sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                sourceSize:MTLSizeMake(_scaled.width, _scaled.height, 1) toTexture:drawable.texture
-          destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
     if (!_presented) {
         [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
             if (presented.presentedTime <= 0) return;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (view.paused || self->_presented) return;
                 self->_presented = YES;
-                [self logEvent:@"MetalFX temporal: quadro apresentado"];
-                self->_status.text = [self->_cpuStatus stringByAppendingString:@"\nMetalFX temporal: quadro apresentado"];
+                [self logEvent:@"Metal: quadro 720p apresentado"];
+                self->_status.text = [self->_cpuStatus stringByAppendingString:@"\n720p · limite de 30 FPS · MetalFX desligado"];
             });
         }];
     }
     _inFlight = YES;
-    ++_frame;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_inFlight = NO;
