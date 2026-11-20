@@ -34,6 +34,8 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     UILabel *_fileStatus;
     UIButton *_openFile;
     UIButton *_openFolder;
+    UIButton *_openLocalFile;
+    NSURL *_documentsURL;
     BOOL _selectingFolder;
     NSURL *_logURL;
     NSString *_cpuStatus;
@@ -49,9 +51,9 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
-                                                           inDomains:NSUserDomainMask].firstObject;
-    _logURL = [documents URLByAppendingPathComponent:@"Diagnostico.log"];
+    _documentsURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
+                                                       inDomains:NSUserDomainMask].firstObject;
+    _logURL = [_documentsURL URLByAppendingPathComponent:@"Diagnostico.log"];
     [self logEvent:[NSString stringWithFormat:@"App aberto | build=%@ | iOS=%@",
                    [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
                    UIDevice.currentDevice.systemVersion]];
@@ -95,6 +97,14 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     [_openFolder addTarget:self action:@selector(openFolder:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_openFolder];
 
+    _openLocalFile = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *localStyle = [UIButtonConfiguration filledButtonConfiguration];
+    localStyle.title = @"Ler pasta local";
+    _openLocalFile.configuration = localStyle;
+    _openLocalFile.translatesAutoresizingMaskIntoConstraints = NO;
+    [_openLocalFile addTarget:self action:@selector(openLocalFile:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_openLocalFile];
+
     UIButton *shareLog = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *shareStyle = [UIButtonConfiguration filledButtonConfiguration];
     shareStyle.title = @"Compartilhar log";
@@ -125,6 +135,10 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         [_openFolder.leadingAnchor constraintEqualToAnchor:_openFile.leadingAnchor],
         [_openFolder.topAnchor constraintEqualToAnchor:_openFile.bottomAnchor constant:8],
         [_openFolder.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [_openLocalFile.leadingAnchor constraintEqualToAnchor:_openFolder.trailingAnchor constant:8],
+        [_openLocalFile.centerYAnchor constraintEqualToAnchor:_openFolder.centerYAnchor],
+        [_openLocalFile.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [_openLocalFile.trailingAnchor constraintLessThanOrEqualToAnchor:_status.trailingAnchor],
         [_fileStatus.topAnchor constraintEqualToAnchor:_openFolder.bottomAnchor constant:8],
     ]];
 
@@ -214,6 +228,22 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     [self presentPickerForFolder:YES];
 }
 
+- (void)openLocalFile:(UIButton *)sender {
+    (void)sender;
+    if (_documentsURL != nil) {
+        for (NSString *relativePath in @[@"game/eboot.bin", @"eboot.bin"]) {
+            NSURL *fileURL = [_documentsURL URLByAppendingPathComponent:relativePath];
+            BOOL isDirectory = NO;
+            if ([NSFileManager.defaultManager fileExistsAtPath:fileURL.path isDirectory:&isDirectory] && !isDirectory) {
+                [self readFile:fileURL scope:nil];
+                return;
+            }
+        }
+    }
+    _fileStatus.text = @"Coloque eboot.bin ou a pasta game em Arquivos → No Meu iPhone → Bloodborne.";
+    [self logEvent:@"Pasta local: eboot.bin ausente em Documents/game e Documents"];
+}
+
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     (void)controller;
     [self logEvent:_selectingFolder ? @"Seletor de pastas cancelado" : @"Seletor de arquivos cancelado"];
@@ -224,14 +254,18 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     NSURL *url = urls.firstObject;
     if (url == nil) return;
 
-    BOOL selectedFolder = _selectingFolder;
+    NSURL *fileURL = _selectingFolder ? [url URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO] : url;
+    [self readFile:fileURL scope:url];
+}
+
+- (void)readFile:(NSURL *)fileURL scope:(NSURL *)scope {
     _openFile.enabled = NO;
     _openFolder.enabled = NO;
-    _fileStatus.text = selectedFolder ? @"Procurando eboot.bin na pasta…" : @"Lendo arquivo…";
-    [self logEvent:@"Leitura externa iniciada"];
+    _openLocalFile.enabled = NO;
+    _fileStatus.text = @"Lendo arquivo…";
+    [self logEvent:scope ? @"Leitura pelo seletor iniciada" : @"Leitura da pasta local iniciada"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL accessed = [url startAccessingSecurityScopedResource];
-        NSURL *fileURL = selectedFolder ? [url URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO] : url;
+        BOOL accessed = [scope startAccessingSecurityScopedResource];
         NSError *coordinationError = nil;
         __block NSError *readError = nil;
         __block NSString *digest = nil;
@@ -244,13 +278,13 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
             readError = accessorError;
             count = bytesRead;
         }];
-        if (accessed) [url stopAccessingSecurityScopedResource];
+        if (accessed) [scope stopAccessingSecurityScopedResource];
 
         NSError *failure = coordinationError ?: readError;
         BOOL success = digest != nil && failure == nil;
         NSString *event = success
-            ? [NSString stringWithFormat:@"Leitura externa concluída | bytes=%llu", count]
-            : [NSString stringWithFormat:@"Falha na leitura externa | dominio=%@ | codigo=%ld",
+            ? [NSString stringWithFormat:@"Leitura concluída | bytes=%llu", count]
+            : [NSString stringWithFormat:@"Falha na leitura | dominio=%@ | codigo=%ld",
                                          failure.domain ?: @"indisponível", (long)failure.code];
         NSString *status = success
             ? [NSString stringWithFormat:@"%@\nLeitura concluída: %llu bytes\nSHA-256: %@",
@@ -262,6 +296,7 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
             self->_fileStatus.text = status;
             self->_openFile.enabled = YES;
             self->_openFolder.enabled = YES;
+            self->_openLocalFile.enabled = YES;
         });
     });
 }
