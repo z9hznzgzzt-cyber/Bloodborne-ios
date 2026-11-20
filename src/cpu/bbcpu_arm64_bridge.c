@@ -24,7 +24,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #if defined(BBIOS_HAS_AOT_SHARDS)
 extern const bbios_aot_func_entry_t *bbios_aot_get_registry(size_t *out_count);
 #elif defined(__APPLE__)
-extern const bbios_aot_func_entry_t *bbios_aot_get_registry(size_t *out_count) __attribute__((weak));
+extern const bbios_aot_func_entry_t *bbios_aot_get_registry(size_t *out_count) __attribute__((weak_import));
 #endif
 
 static bbios_exec_mode_t g_exec_mode = BBIOS_EXEC_AOT_OR_INTERP;
