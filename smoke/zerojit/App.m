@@ -33,6 +33,8 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     UILabel *_status;
     UILabel *_fileStatus;
     UIButton *_openFile;
+    UIButton *_openFolder;
+    BOOL _selectingFolder;
     NSURL *_logURL;
     NSString *_cpuStatus;
     id<MTLCommandQueue> _queue;
@@ -85,6 +87,14 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     [_openFile addTarget:self action:@selector(openFile:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_openFile];
 
+    _openFolder = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *folderStyle = [UIButtonConfiguration tintedButtonConfiguration];
+    folderStyle.title = @"Abrir pasta do jogo";
+    _openFolder.configuration = folderStyle;
+    _openFolder.translatesAutoresizingMaskIntoConstraints = NO;
+    [_openFolder addTarget:self action:@selector(openFolder:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_openFolder];
+
     UIButton *shareLog = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *shareStyle = [UIButtonConfiguration filledButtonConfiguration];
     shareStyle.title = @"Compartilhar log";
@@ -112,7 +122,10 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
         [shareLog.trailingAnchor constraintLessThanOrEqualToAnchor:_status.trailingAnchor],
         [_fileStatus.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
         [_fileStatus.trailingAnchor constraintEqualToAnchor:_status.trailingAnchor],
-        [_fileStatus.topAnchor constraintEqualToAnchor:_openFile.bottomAnchor constant:8],
+        [_openFolder.leadingAnchor constraintEqualToAnchor:_openFile.leadingAnchor],
+        [_openFolder.topAnchor constraintEqualToAnchor:_openFile.bottomAnchor constant:8],
+        [_openFolder.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [_fileStatus.topAnchor constraintEqualToAnchor:_openFolder.bottomAnchor constant:8],
     ]];
 
     unsigned long long result = 0, fallbacks = 0;
@@ -181,12 +194,29 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     [self logEvent:@"iOS sinalizou pressão de memória"];
 }
 
+- (void)presentPickerForFolder:(BOOL)folder {
+    _selectingFolder = folder;
+    UTType *type = folder ? UTTypeFolder : UTTypeItem;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type] asCopy:NO];
+    picker.delegate = self;
+    [self logEvent:folder ? @"Seletor de pastas aberto" : @"Seletor de arquivos aberto"];
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
 - (void)openFile:(UIButton *)sender {
     (void)sender;
-    UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
+    [self presentPickerForFolder:NO];
+}
+
+- (void)openFolder:(UIButton *)sender {
+    (void)sender;
+    [self presentPickerForFolder:YES];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
+    [self logEvent:_selectingFolder ? @"Seletor de pastas cancelado" : @"Seletor de arquivos cancelado"];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
@@ -194,17 +224,20 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     NSURL *url = urls.firstObject;
     if (url == nil) return;
 
+    BOOL selectedFolder = _selectingFolder;
     _openFile.enabled = NO;
-    _fileStatus.text = @"Lendo arquivo…";
+    _openFolder.enabled = NO;
+    _fileStatus.text = selectedFolder ? @"Procurando eboot.bin na pasta…" : @"Lendo arquivo…";
     [self logEvent:@"Leitura externa iniciada"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL accessed = [url startAccessingSecurityScopedResource];
+        NSURL *fileURL = selectedFolder ? [url URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO] : url;
         NSError *coordinationError = nil;
         __block NSError *readError = nil;
         __block NSString *digest = nil;
         __block unsigned long long count = 0;
         NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
-        [coordinator coordinateReadingItemAtURL:url options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
+        [coordinator coordinateReadingItemAtURL:fileURL options:0 error:&coordinationError byAccessor:^(NSURL *readURL) {
             NSError *accessorError = nil;
             unsigned long long bytesRead = 0;
             digest = SmokeReadFile(readURL, &bytesRead, &accessorError);
@@ -221,13 +254,14 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
                                          failure.domain ?: @"indisponível", (long)failure.code];
         NSString *status = success
             ? [NSString stringWithFormat:@"%@\nLeitura concluída: %llu bytes\nSHA-256: %@",
-                                         url.lastPathComponent, count, digest]
-            : [NSString stringWithFormat:@"Falha de leitura: %@",
-                                         failure.localizedDescription ?: @"arquivo indisponível"];
+                                         fileURL.lastPathComponent, count, digest]
+            : [NSString stringWithFormat:@"Falha ao ler %@: %@",
+                                         fileURL.lastPathComponent, failure.localizedDescription ?: @"arquivo indisponível"];
         dispatch_async(dispatch_get_main_queue(), ^{
             [self logEvent:event];
             self->_fileStatus.text = status;
             self->_openFile.enabled = YES;
+            self->_openFolder.enabled = YES;
         });
     });
 }
