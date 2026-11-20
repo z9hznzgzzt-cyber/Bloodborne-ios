@@ -1,5 +1,127 @@
-#pragma once
+#ifndef BBIOS_HLE_H
+#define BBIOS_HLE_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "bbios/aot_abi.h"
 
-bool bbios_hle_try_dispatch(bbios_x64_context_t *context);
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Orbis System V AMD64 <-> Host ARM64 HLE Symbol, Universal 701-NID Bridge & Call Trace
+ * Target: Bloodborne v1.09 (CUSA03173) on iPhone Air (A19 Pro, 12 GB RAM, Zero-JIT).
+ *
+ * PS4 eboot.bin passes up to 6 integer/pointer arguments in:
+ *   RDI, RSI, RDX, RCX, R8, R9
+ * and returns 64-bit status/values in RAX (floating-point in XMM0..XMM7 -> XMM0).
+ *
+ * Registering or auto-stubbing an HLE handler maps an authentic 11-character Orbis NID
+ * (SHA-1 + Orbis salt) to a synthetic guest trampoline RIP in [BBIOS_HLE_TRAMPOLINE_BASE, ...)
+ * so guest CALL / JMP [GOT] instructions dispatch cleanly into native ARM64 C17 handlers.
+ */
+
+#define BBIOS_HLE_TRAMPOLINE_BASE 0x00007FFF00000000ULL
+#define BBIOS_HLE_TRAMPOLINE_STEP 0x10ULL
+
+/* Common PS4 Orbis Kernel / Subsystem Error Codes */
+#define BBIOS_ORBIS_OK                    0ULL
+#define BBIOS_ORBIS_ERROR_ENOENT          0x80020002ULL
+#define BBIOS_ORBIS_ERROR_ESRCH           0x80020003ULL
+#define BBIOS_ORBIS_ERROR_EBADF           0x80020009ULL
+#define BBIOS_ORBIS_ERROR_ENOMEM          0x8002000CULL
+#define BBIOS_ORBIS_ERROR_EACCES          0x8002000DULL
+#define BBIOS_ORBIS_ERROR_EBUSY           0x80020010ULL
+#define BBIOS_ORBIS_ERROR_EEXIST          0x80020011ULL
+#define BBIOS_ORBIS_ERROR_EINVAL          0x80020016ULL
+#define BBIOS_ORBIS_ERROR_EMFILE          0x80020018ULL
+#define BBIOS_ORBIS_ERROR_EAGAIN          0x80020023ULL
+#define BBIOS_ORBIS_ERROR_ETIMEDOUT       0x8002003CULL
+
+typedef uint64_t (*bbios_hle_thunk_fn_t)(
+    uint64_t arg0_rdi,
+    uint64_t arg1_rsi,
+    uint64_t arg2_rdx,
+    uint64_t arg3_rcx,
+    uint64_t arg4_r8,
+    uint64_t arg5_r9,
+    bbios_x64_context_t *ctx
+);
+
+typedef struct bbios_hle_symbol {
+    const char          *module_name;
+    const char          *nid;
+    const char          *debug_name;
+    uint64_t             trampoline_rip;
+    bbios_hle_thunk_fn_t handler;
+} bbios_hle_symbol_t;
+
+typedef struct bbios_hle_trace_entry {
+    const char *module_name;
+    const char *nid;
+    const char *debug_name;
+    uint64_t    call_count;
+    uint64_t    first_arg0;
+} bbios_hle_trace_entry_t;
+
+typedef struct bbios_pad_state {
+    uint32_t buttons;
+    uint8_t  left_x;
+    uint8_t  left_y;
+    uint8_t  right_x;
+    uint8_t  right_y;
+    uint8_t  l2_analog;
+    uint8_t  r2_analog;
+    bool     connected;
+} bbios_pad_state_t;
+
+typedef void (*bbios_guest_thread_runner_fn_t)(bbios_x64_context_t *thread_ctx);
+typedef int  (*bbios_guest_compar_runner_fn_t)(
+    bbios_x64_context_t *ctx,
+    uint64_t             compar_rip,
+    uint64_t             elem_a_ptr,
+    uint64_t             elem_b_ptr
+);
+
+void                            bbios_hle_init(const char *ios_documents_dir);
+uint64_t                        bbios_hle_register_nid(const char *module_name, const char *nid, const char *debug_name, bbios_hle_thunk_fn_t fn);
+uint64_t                        bbios_hle_lookup_nid(const char *module_name, const char *nid);
+uint64_t                        bbios_hle_resolve_or_stub_nid(const char *module_name, const char *nid);
+bool                            bbios_hle_try_dispatch(bbios_x64_context_t *ctx);
+
+size_t                          bbios_hle_get_symbol_count(void);
+const bbios_hle_symbol_t       *bbios_hle_get_symbol_at(size_t index);
+
+/* Chronological First-Call Telemetry & Boot Milestone Inspection */
+size_t                          bbios_hle_get_unique_called_count(void);
+const bbios_hle_trace_entry_t  *bbios_hle_get_unique_called_at(size_t idx);
+bool                            bbios_hle_reached_video_or_gnm(void);
+
+const char                     *bbios_hle_get_dvdroot_path(void);
+const char                     *bbios_hle_get_savedata_path(void);
+const char                     *bbios_hle_get_documents_path(void);
+int                             bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, size_t out_size);
+
+/* Lock-free atomic DualShock 4 / GameController / Touch Overlay bridge callable from Swift */
+void                            bbios_hle_set_pad_state(
+    uint32_t buttons,
+    uint8_t  left_x,
+    uint8_t  left_y,
+    uint8_t  right_x,
+    uint8_t  right_y,
+    uint8_t  l2_analog,
+    uint8_t  r2_analog
+);
+void                            bbios_hle_get_pad_state(bbios_pad_state_t *out_state);
+
+/* Optional hooks for spawning guest threads and invoking guest comparator callbacks (qsort/bsearch) */
+void                            bbios_hle_set_guest_thread_runner(bbios_guest_thread_runner_fn_t runner);
+void                            bbios_hle_set_guest_compar_runner(bbios_guest_compar_runner_fn_t runner);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BBIOS_HLE_H */

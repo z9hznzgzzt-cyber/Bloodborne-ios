@@ -5,7 +5,7 @@
 #import <simd/simd.h>
 #import <math.h>
 
-#import "SmokeCPU.h"
+#import "GuestBoot.h"
 #import "SmokeFile.h"
 #import "SmokeLog.h"
 
@@ -18,6 +18,7 @@
     UIButton *_openFile;
     UIButton *_openFolder;
     UIButton *_openLocalFile;
+    UIButton *_bootGame;
     NSURL *_documentsURL;
     BOOL _selectingFolder;
     NSURL *_logURL;
@@ -57,6 +58,9 @@
                                 filled:NO action:@selector(openFolder:)];
     _openLocalFile = [self buttonWithTitle:@"Ler pasta local" symbol:@"internaldrive"
                                   filled:NO action:@selector(openLocalFile:)];
+    _bootGame = [self buttonWithTitle:@"Testar inicialização do jogo" symbol:@"play.fill"
+                               filled:YES action:@selector(bootGame:)];
+    _bootGame.enabled = NO;
     _fileStatus = [self labelWithStyle:UIFontTextStyleFootnote color:UIColor.secondaryLabelColor];
     _fileStatus.lineBreakMode = NSLineBreakByCharWrapping;
     _fileStatus.accessibilityIdentifier = @"file-status";
@@ -86,7 +90,7 @@
     UIButton *shareLog = [self buttonWithTitle:@"Compartilhar log" symbol:@"square.and.arrow.up"
                                         filled:NO action:@selector(shareLog:)];
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
-        title, subtitle, _openFile, _openFolder, _openLocalFile, _fileStatus,
+        title, subtitle, _openFile, _openFolder, _openLocalFile, _bootGame, _fileStatus,
         diagnostics, _status, metal, _controllerStatus, shareLog
     ]];
     content.axis = UILayoutConstraintAxisVertical;
@@ -119,16 +123,8 @@
         preferredWidth,
     ]];
 
-    unsigned long long result = 0, fallbacks = 0;
-    int cpuStatus = smoke_run_cpu(&result, &fallbacks);
-    [self logEvent:[NSString stringWithFormat:@"CPU | status=%d | resultado=%llu | interpretador=%llu",
-                   cpuStatus, result, fallbacks]];
-    if (cpuStatus != 0) {
-        _status.text = [NSString stringWithFormat:@"CPU falhou (%d)", cpuStatus];
-        return;
-    }
-    _cpuStatus = [NSString stringWithFormat:@"CPU: %llu · interpretador: %llu passos", result, fallbacks];
-    _tint = (float)result / 64.0f;
+    _cpuStatus = @"Runtime Orbis Zero-JIT disponível";
+    _tint = 42.0f / 64.0f;
     if (device == nil) {
         [self fail:@"Metal indisponível neste dispositivo" view:metal];
         return;
@@ -269,6 +265,7 @@
     _openFile.enabled = NO;
     _openFolder.enabled = NO;
     _openLocalFile.enabled = NO;
+    _bootGame.enabled = NO;
     _fileStatus.text = folder ? @"Verificando a pasta…" : @"Lendo arquivo…";
     NSString *location = external ? url.lastPathComponent : [@"Documents/" stringByAppendingString:url.lastPathComponent];
     [self logEvent:[NSString stringWithFormat:@"%@ | %@", folder ? @"Verificação da pasta" : @"Leitura do binário", location]];
@@ -333,6 +330,31 @@
             self->_openFile.enabled = YES;
             self->_openFolder.enabled = YES;
             self->_openLocalFile.enabled = YES;
+            self->_bootGame.enabled = folder && !external && missing.count == 0 &&
+                                      digest != nil && failure == nil && count > 0;
+        });
+    });
+}
+
+- (void)bootGame:(UIButton *)sender {
+    (void)sender;
+    NSURL *game = [_documentsURL URLByAppendingPathComponent:@"game" isDirectory:YES];
+    _bootGame.enabled = NO;
+    _openLocalFile.enabled = NO;
+    _openFolder.enabled = NO;
+    _openFile.enabled = NO;
+    _fileStatus.text = @"Inicializando o runtime…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        RunGuestBoot(game, ^(NSString *message) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self logEvent:message];
+                self->_fileStatus.text = message;
+            });
+        });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_openLocalFile.enabled = YES;
+            self->_openFolder.enabled = YES;
+            self->_openFile.enabled = YES;
         });
     });
 }

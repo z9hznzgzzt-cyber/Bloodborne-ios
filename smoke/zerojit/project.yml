@@ -14,15 +14,15 @@ targets:
     sources:
       - App.m
       - Frame.metal
-      - SmokeCPU.c
+      - GuestBoot.m
       - SmokeFile.m
       - SmokeLog.m
       - ../../src/cpu/aot_dispatcher.c
       - ../../src/cpu/x64_zerojit_interp.c
       - ../../src/cpu/bbcpu_arm64_bridge.c
-      - path: fixture
-        includes:
-          - '*.c'
+      - ../../src/platform
+      - ../../src/hle
+      - ../../src/gpu
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.zerojit.smoke
@@ -30,15 +30,15 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Bloodborne
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         MARKETING_VERSION: '1.0'
-        CURRENT_PROJECT_VERSION: '9'
+        CURRENT_PROJECT_VERSION: '10'
         TARGETED_DEVICE_FAMILY: '1,2'
         ARCHS: arm64
         CLANG_ENABLE_OBJC_ARC: YES
-        GCC_C_LANGUAGE_STANDARD: c17
-        GCC_PREPROCESSOR_DEFINITIONS: '$(inherited) BBIOS_HAS_AOT_SHARDS=1 BBIOS_FORCE_AOT_ONLY=1'
+        GCC_C_LANGUAGE_STANDARD: gnu17
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        GCC_PREPROCESSOR_DEFINITIONS: '$(inherited) BBIOS_FORCE_AOT_ONLY=1'
         HEADER_SEARCH_PATHS:
           - '$(SRCROOT)/../../include'
-          - '$(SRCROOT)/fixture'
         OTHER_CFLAGS: '$(inherited) -fno-fast-math -Wno-comment'
     dependencies:
       - sdk: UIKit.framework
@@ -46,4 +46,6 @@ targets:
       - sdk: Metal.framework
       - sdk: GameController.framework
       - sdk: MetalKit.framework
+      - sdk: MetalFX.framework
+      - sdk: QuartzCore.framework
     scheme: {}
