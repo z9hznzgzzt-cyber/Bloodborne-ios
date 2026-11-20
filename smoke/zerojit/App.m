@@ -57,89 +57,76 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     [self logEvent:[NSString stringWithFormat:@"App aberto | build=%@ | iOS=%@",
                    [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
                    UIDevice.currentDevice.systemVersion]];
-    self.view.backgroundColor = UIColor.blackColor;
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+    UILabel *title = [self labelWithStyle:UIFontTextStyleLargeTitle color:UIColor.labelColor];
+    title.text = @"Bloodborne";
+    title.accessibilityTraits |= UIAccessibilityTraitHeader;
+
+    UILabel *subtitle = [self labelWithStyle:UIFontTextStyleBody color:UIColor.secondaryLabelColor];
+    subtitle.text = @"Selecione o eboot.bin para verificar a leitura e a integridade do arquivo.";
+
+    _openFile = [self buttonWithTitle:@"Selecionar arquivo .bin" symbol:@"doc.badge.plus"
+                              filled:YES action:@selector(openFile:)];
+    _openFolder = [self buttonWithTitle:@"Abrir pasta do jogo" symbol:@"folder"
+                                filled:NO action:@selector(openFolder:)];
+    _openLocalFile = [self buttonWithTitle:@"Ler pasta local" symbol:@"internaldrive"
+                                  filled:NO action:@selector(openLocalFile:)];
+    _fileStatus = [self labelWithStyle:UIFontTextStyleFootnote color:UIColor.secondaryLabelColor];
+    _fileStatus.lineBreakMode = NSLineBreakByCharWrapping;
+    _fileStatus.accessibilityIdentifier = @"file-status";
+
+    UILabel *diagnostics = [self labelWithStyle:UIFontTextStyleHeadline color:UIColor.labelColor];
+    diagnostics.text = @"Diagnóstico";
+    diagnostics.accessibilityTraits |= UIAccessibilityTraitHeader;
+    _status = [self labelWithStyle:UIFontTextStyleFootnote color:UIColor.secondaryLabelColor];
+    _status.accessibilityIdentifier = @"smoke-status";
+
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    MTKView *metal = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
-    metal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    MTKView *metal = [[MTKView alloc] initWithFrame:CGRectZero device:device];
     metal.paused = YES;
     metal.preferredFramesPerSecond = 30;
     metal.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
     metal.framebufferOnly = NO;
-    [self.view addSubview:metal];
+    metal.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    metal.layer.cornerRadius = 12.0;
+    metal.clipsToBounds = YES;
+    [metal.heightAnchor constraintEqualToConstant:112].active = YES;
 
-    _status = [[UILabel alloc] init];
-    _status.translatesAutoresizingMaskIntoConstraints = NO;
-    _status.numberOfLines = 0;
-    _status.textColor = UIColor.whiteColor;
-    _status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
-    _status.accessibilityIdentifier = @"smoke-status";
-    _status.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightMedium];
-    [self.view addSubview:_status];
-    [NSLayoutConstraint activateConstraints:@[
-        [_status.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
-        [_status.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
-        [_status.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-16],
+    UIButton *shareLog = [self buttonWithTitle:@"Compartilhar log" symbol:@"square.and.arrow.up"
+                                        filled:NO action:@selector(shareLog:)];
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
+        title, subtitle, _openFile, _openFolder, _openLocalFile, _fileStatus,
+        diagnostics, _status, metal, shareLog
     ]];
+    content.axis = UILayoutConstraintAxisVertical;
+    content.spacing = 10.0;
+    [content setCustomSpacing:22.0 afterView:subtitle];
+    [content setCustomSpacing:22.0 afterView:_fileStatus];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _openFile = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *buttonStyle = [UIButtonConfiguration filledButtonConfiguration];
-    buttonStyle.title = @"Abrir arquivo";
-    _openFile.configuration = buttonStyle;
-    _openFile.translatesAutoresizingMaskIntoConstraints = NO;
-    [_openFile addTarget:self action:@selector(openFile:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_openFile];
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    [scroll addSubview:content];
 
-    _openFolder = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *folderStyle = [UIButtonConfiguration tintedButtonConfiguration];
-    folderStyle.title = @"Abrir pasta do jogo";
-    _openFolder.configuration = folderStyle;
-    _openFolder.translatesAutoresizingMaskIntoConstraints = NO;
-    [_openFolder addTarget:self action:@selector(openFolder:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_openFolder];
-
-    _openLocalFile = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *localStyle = [UIButtonConfiguration filledButtonConfiguration];
-    localStyle.title = @"Ler pasta local";
-    _openLocalFile.configuration = localStyle;
-    _openLocalFile.translatesAutoresizingMaskIntoConstraints = NO;
-    [_openLocalFile addTarget:self action:@selector(openLocalFile:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_openLocalFile];
-
-    UIButton *shareLog = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *shareStyle = [UIButtonConfiguration filledButtonConfiguration];
-    shareStyle.title = @"Compartilhar log";
-    shareLog.configuration = shareStyle;
-    shareLog.translatesAutoresizingMaskIntoConstraints = NO;
-    [shareLog addTarget:self action:@selector(shareLog:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:shareLog];
-
-    _fileStatus = [[UILabel alloc] init];
-    _fileStatus.translatesAutoresizingMaskIntoConstraints = NO;
-    _fileStatus.numberOfLines = 0;
-    _fileStatus.lineBreakMode = NSLineBreakByCharWrapping;
-    _fileStatus.textColor = UIColor.whiteColor;
-    _fileStatus.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
-    _fileStatus.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
-    _fileStatus.accessibilityIdentifier = @"file-status";
-    [self.view addSubview:_fileStatus];
+    UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
+    NSLayoutConstraint *preferredWidth = [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor
+                                                                              constant:-40.0];
+    preferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [_openFile.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
-        [_openFile.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16],
-        [_openFile.heightAnchor constraintGreaterThanOrEqualToConstant:44],
-        [shareLog.leadingAnchor constraintEqualToAnchor:_openFile.trailingAnchor constant:8],
-        [shareLog.centerYAnchor constraintEqualToAnchor:_openFile.centerYAnchor],
-        [shareLog.heightAnchor constraintGreaterThanOrEqualToConstant:44],
-        [shareLog.trailingAnchor constraintLessThanOrEqualToAnchor:_status.trailingAnchor],
-        [_fileStatus.leadingAnchor constraintEqualToAnchor:_status.leadingAnchor],
-        [_fileStatus.trailingAnchor constraintEqualToAnchor:_status.trailingAnchor],
-        [_openFolder.leadingAnchor constraintEqualToAnchor:_openFile.leadingAnchor],
-        [_openFolder.topAnchor constraintEqualToAnchor:_openFile.bottomAnchor constant:8],
-        [_openFolder.heightAnchor constraintGreaterThanOrEqualToConstant:44],
-        [_openLocalFile.leadingAnchor constraintEqualToAnchor:_openFolder.trailingAnchor constant:8],
-        [_openLocalFile.centerYAnchor constraintEqualToAnchor:_openFolder.centerYAnchor],
-        [_openLocalFile.heightAnchor constraintGreaterThanOrEqualToConstant:44],
-        [_openLocalFile.trailingAnchor constraintLessThanOrEqualToAnchor:_status.trailingAnchor],
-        [_fileStatus.topAnchor constraintEqualToAnchor:_openFolder.bottomAnchor constant:8],
+        [scroll.leadingAnchor constraintEqualToAnchor:safeArea.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safeArea.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:safeArea.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safeArea.bottomAnchor],
+        [content.centerXAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.centerXAnchor],
+        [content.widthAnchor constraintLessThanOrEqualToConstant:520.0],
+        [content.widthAnchor constraintLessThanOrEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40.0],
+        [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [scroll.contentLayoutGuide.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:24.0],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24.0],
+        preferredWidth,
     ]];
 
     unsigned long long result = 0, fallbacks = 0;
@@ -181,6 +168,30 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     metal.paused = NO;
 }
 
+- (UILabel *)labelWithStyle:(UIFontTextStyle)style color:(UIColor *)color {
+    UILabel *label = [[UILabel alloc] init];
+    label.font = [UIFont preferredFontForTextStyle:style];
+    label.adjustsFontForContentSizeCategory = YES;
+    label.textColor = color;
+    label.numberOfLines = 0;
+    return label;
+}
+
+- (UIButton *)buttonWithTitle:(NSString *)title symbol:(NSString *)symbol filled:(BOOL)filled action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *appearance = filled ? [UIButtonConfiguration filledButtonConfiguration]
+                                                : [UIButtonConfiguration tintedButtonConfiguration];
+    appearance.title = title;
+    appearance.titleLineBreakMode = NSLineBreakByWordWrapping;
+    appearance.image = [UIImage systemImageNamed:symbol];
+    appearance.imagePadding = 10.0;
+    appearance.buttonSize = UIButtonConfigurationSizeLarge;
+    button.configuration = appearance;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
 - (void)logEvent:(NSString *)event {
     NSError *error = nil;
     if (_logURL == nil || !SmokeAppendLog(_logURL, event, &error)) {
@@ -210,9 +221,14 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
 
 - (void)presentPickerForFolder:(BOOL)folder {
     _selectingFolder = folder;
-    UTType *type = folder ? UTTypeFolder : UTTypeItem;
+    NSArray<UTType *> *contentTypes = @[UTTypeFolder];
+    if (!folder) {
+        UTType *binaryType = [UTType typeWithFilenameExtension:@"bin" conformingToType:UTTypeData];
+        // Some providers advertise .bin files as generic data.
+        contentTypes = binaryType ? @[binaryType, UTTypeData] : @[UTTypeData];
+    }
     UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type] asCopy:NO];
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:contentTypes asCopy:!folder];
     picker.delegate = self;
     [self logEvent:folder ? @"Seletor de pastas aberto" : @"Seletor de arquivos aberto"];
     [self presentViewController:picker animated:YES completion:nil];
@@ -255,7 +271,12 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format,
     if (url == nil) return;
 
     NSURL *fileURL = _selectingFolder ? [url URLByAppendingPathComponent:@"eboot.bin" isDirectory:NO] : url;
-    [self readFile:fileURL scope:url];
+    if (!_selectingFolder && [fileURL.pathExtension caseInsensitiveCompare:@"bin"] != NSOrderedSame) {
+        _fileStatus.text = @"Selecione um arquivo com a extensão .bin.";
+        [self logEvent:@"Seletor: extensão diferente de .bin"];
+        return;
+    }
+    [self readFile:fileURL scope:_selectingFolder ? url : nil];
 }
 
 - (void)readFile:(NSURL *)fileURL scope:(NSURL *)scope {
