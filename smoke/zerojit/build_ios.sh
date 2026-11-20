@@ -24,13 +24,14 @@ xcodebuild -project "$smoke/ZeroJITSmoke.xcodeproj" -scheme ZeroJITSmoke \
 app="$build/xcode/Build/Products/Release-iphoneos/ZeroJITSmoke.app"
 test -s "$app/ZeroJITSmoke"
 test -s "$app/default.metallib"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")" = Bloodborne
 test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")" = '17.0'
 test "$(xcrun lipo -archs "$app/ZeroJITSmoke")" = arm64
 stage="$(mktemp -d "$build/package.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/Payload"
 ditto "$app" "$stage/Payload/ZeroJITSmoke.app"
-ipa="$build/ZeroJITSmoke-unsigned.ipa"
+ipa="$build/Bloodborne-unsigned.ipa"
 rm -f -- "$ipa"
 (cd "$stage" && zip -q -r "$ipa" Payload)
 unzip -tq "$ipa"

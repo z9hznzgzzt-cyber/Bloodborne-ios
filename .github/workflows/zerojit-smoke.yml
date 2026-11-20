@@ -25,8 +25,8 @@ jobs:
         run: bash smoke/zerojit/build_ios.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: ZeroJITSmoke-unsigned
+          name: Bloodborne-unsigned
           path: |
-            build/zerojit-smoke/ZeroJITSmoke-unsigned.ipa
+            build/zerojit-smoke/Bloodborne-unsigned.ipa
             smoke/zerojit/fixture/fixture_manifest.json
           if-no-files-found: error
