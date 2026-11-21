@@ -810,7 +810,28 @@ static uint64_t hle_libc_wmemcmp(
     uint64_t s1, uint64_t s2, uint64_t n,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    return hle_libc_wcsncmp(s1, s2, n, rcx, r8, r9, ctx);
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
+    const uint16_t *left = (const uint16_t *)(uintptr_t)s1;
+    const uint16_t *right = (const uint16_t *)(uintptr_t)s2;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (left[i] != right[i]) {
+            return (uint64_t)(int64_t)((int)left[i] - (int)right[i]);
+        }
+    }
+    return 0;
+}
+
+static uint64_t hle_libc_wmemchr(
+    uint64_t input, uint64_t value, uint64_t n,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
+    const uint16_t *data = (const uint16_t *)(uintptr_t)input;
+    if (!data) return 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (data[i] == (uint16_t)value) return (uint64_t)(uintptr_t)&data[i];
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -1841,6 +1862,7 @@ void bbios_register_libc_nids(void) {
     bbios_hle_register_nid("libc", "Noj9PsJrsa8", "wmemmove", hle_libc_wmemmove);
     bbios_hle_register_nid("libc", "Al8MZJh-4hM", "wmemset", hle_libc_wmemset);
     bbios_hle_register_nid("libc", "QJ5xVfKkni0", "wmemcmp", hle_libc_wmemcmp);
+    bbios_hle_register_nid("libc", "fnUEjBCNRVU", "wmemchr", hle_libc_wmemchr);
 
     /* Numeric Parsing, Algorithms, Rand, Env, Time & setjmp */
     bbios_hle_register_nid("libc", "mXlxhmLNMPg", "strtol", hle_libc_strtol);

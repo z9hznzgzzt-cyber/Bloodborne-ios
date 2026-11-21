@@ -178,8 +178,12 @@ static inline void vec_clear_upper_if_vex128(bbios_vec256_t *dst, const bbios_ve
 
 /* --- ARM64 TSO-Ordered Memory Load/Store Helpers --- */
 
+/* Guest mappings are above 64 KiB. Catch NULL plus a field offset
+ * before attempting a host memory access. */
+#define BBIOS_GUEST_NULL_GUARD 0x10000ULL
+
 static bool tso_load_int(uint64_t addr, uint8_t width_bits, bool seq_cst, uint64_t *out_val) {
-    if (addr == 0ULL) {
+    if (addr < BBIOS_GUEST_NULL_GUARD) {
         return false;
     }
     const memory_order ord = seq_cst ? memory_order_seq_cst : memory_order_acquire;
@@ -229,7 +233,7 @@ static bool tso_load_int(uint64_t addr, uint8_t width_bits, bool seq_cst, uint64
 }
 
 static bool tso_store_int(uint64_t addr, uint8_t width_bits, bool seq_cst, uint64_t val) {
-    if (addr == 0ULL) {
+    if (addr < BBIOS_GUEST_NULL_GUARD) {
         return false;
     }
     const memory_order ord = seq_cst ? memory_order_seq_cst : memory_order_release;
@@ -277,7 +281,7 @@ static bool tso_store_int(uint64_t addr, uint8_t width_bits, bool seq_cst, uint6
 }
 
 static bool tso_load_vec(uint64_t addr, size_t byte_len, bbios_vec256_t *out_vec) {
-    if (addr == 0ULL) {
+    if (addr < BBIOS_GUEST_NULL_GUARD) {
         return false;
     }
     memset(out_vec, 0, sizeof(*out_vec));
@@ -287,7 +291,7 @@ static bool tso_load_vec(uint64_t addr, size_t byte_len, bbios_vec256_t *out_vec
 }
 
 static bool tso_store_vec(uint64_t addr, size_t byte_len, const bbios_vec256_t *in_vec) {
-    if (addr == 0ULL) {
+    if (addr < BBIOS_GUEST_NULL_GUARD) {
         return false;
     }
     atomic_thread_fence(memory_order_release);
@@ -3786,10 +3790,36 @@ int bbios_interp_step(bbios_x64_context_t *ctx) {
             uint64_t next_rip = ctx->rip + pos;
             uint8_t xw = (op == 0x86U) ? 8U : width;
             uint64_t rm_val = 0ULL;
+            uint64_t reg_val = read_gpr(ctx, m.reg, xw, has_rex);
+            if (m.is_mem) {
+                uint64_t addr = resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32);
+                if (addr < BBIOS_GUEST_NULL_GUARD) {
+                    return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
+                }
+                /* Memory XCHG is atomic even without an explicit LOCK prefix. */
+                unsigned bytes = xw / 8U;
+                if ((addr & (bytes - 1U)) == 0) {
+                    switch (xw) {
+                        case 8U:
+                            rm_val = atomic_exchange_explicit((_Atomic uint8_t *)(uintptr_t)addr, (uint8_t)reg_val, memory_order_seq_cst);
+                            break;
+                        case 16U:
+                            rm_val = atomic_exchange_explicit((_Atomic uint16_t *)(uintptr_t)addr, (uint16_t)reg_val, memory_order_seq_cst);
+                            break;
+                        case 32U:
+                            rm_val = atomic_exchange_explicit((_Atomic uint32_t *)(uintptr_t)addr, (uint32_t)reg_val, memory_order_seq_cst);
+                            break;
+                        default:
+                            rm_val = atomic_exchange_explicit((_Atomic uint64_t *)(uintptr_t)addr, reg_val, memory_order_seq_cst);
+                            break;
+                    }
+                    write_gpr(ctx, m.reg, xw, has_rex, rm_val);
+                    return interp_ok(ctx, next_rip);
+                }
+            }
             if (!read_rm_int(ctx, &m, xw, has_rex, next_rip, seg_fs, addr_size_32, true, &rm_val)) {
                 return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
             }
-            uint64_t reg_val = read_gpr(ctx, m.reg, xw, has_rex);
             if (!write_rm_int(ctx, &m, xw, has_rex, next_rip, seg_fs, addr_size_32, true, reg_val)) {
                 return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
             }

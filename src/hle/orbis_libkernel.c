@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <io.h>
 #else
+#include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -95,12 +96,14 @@ static bbios_fd_entry_t   g_fds[BBIOS_MAX_ORBIS_FDS];
 #if defined(_WIN32)
 static INIT_ONCE        g_kern_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_kern_lock;
+static CONDITION_VARIABLE g_sema_changed;
 static LARGE_INTEGER    g_qpc_freq;
 static LARGE_INTEGER    g_qpc_start;
 
 static BOOL CALLBACK init_kern_win32(PINIT_ONCE once, PVOID p, PVOID *c) {
     (void)once; (void)p; (void)c;
     InitializeCriticalSection(&g_kern_lock);
+    InitializeConditionVariable(&g_sema_changed);
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_qpc_start);
     return TRUE;
@@ -115,10 +118,12 @@ static void kern_unlock(void) {
 #else
 static pthread_once_t   g_kern_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t  g_kern_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t   g_sema_changed;
 static struct timespec  g_boot_ts;
 
 static void init_kern_posix(void) {
     clock_gettime(CLOCK_MONOTONIC, &g_boot_ts);
+    pthread_cond_init(&g_sema_changed, NULL);
 }
 static void kern_lock(void) {
     pthread_once(&g_kern_once, init_kern_posix);
@@ -684,11 +689,23 @@ uint64_t bbios_thunk_sceKernelStat(
 
     char host_path[1024];
     if (bbios_hle_translate_orbis_path((const char *)(uintptr_t)path_ptr, host_path, sizeof(host_path)) != 0) {
+#if defined(BBIOS_TRACE_BOOT)
+        char trace[170];
+        snprintf(trace, sizeof(trace), "Stat | untranslated | %.140s", (const char *)(uintptr_t)path_ptr);
+        puts(trace);
+        fflush(stdout);
+#endif
         return BBIOS_ORBIS_ERROR_ENOENT;
     }
 
     bbios_orbis_stat_t *guest_sb = (bbios_orbis_stat_t *)(uintptr_t)sb_ptr;
     if (stat_host_path(host_path, guest_sb) != 0) {
+#if defined(BBIOS_TRACE_BOOT)
+        char trace[170];
+        snprintf(trace, sizeof(trace), "Stat | missing | %.140s", (const char *)(uintptr_t)path_ptr);
+        puts(trace);
+        fflush(stdout);
+#endif
         return BBIOS_ORBIS_ERROR_ENOENT;
     }
     return BBIOS_ORBIS_OK;
@@ -716,11 +733,20 @@ typedef struct bbios_sema_entry {
     bool    in_use;
     int32_t count;
     int32_t max_count;
+    unsigned waiters;
 } bbios_sema_entry_t;
 
 #define BBIOS_MAX_SEMAS        128
 #define BBIOS_SEMA_HANDLE_BASE 0x56000000ULL
 static bbios_sema_entry_t g_semas[BBIOS_MAX_SEMAS];
+
+static void wake_sema_waiters(void) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(&g_sema_changed);
+#else
+    pthread_cond_broadcast(&g_sema_changed);
+#endif
+}
 
 static uint64_t hle_sceKernelGetCompiledSdkVersion(
     uint64_t out_ver_ptr, uint64_t rsi, uint64_t rdx,
@@ -821,14 +847,18 @@ static uint64_t hle_sceKernelCreateSema(
     uint64_t init_val, uint64_t max_val, uint64_t opt_ptr, bbios_x64_context_t *ctx
 ) {
     (void)name_ptr; (void)attr; (void)opt_ptr; (void)ctx;
-    if (out_sema_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    int32_t initial = (int32_t)init_val;
+    int32_t maximum = (int32_t)max_val;
+    if (!out_sema_ptr || initial < 0 || maximum <= 0 || initial > maximum) {
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
     kern_lock();
     for (int i = 0; i < BBIOS_MAX_SEMAS; ++i) {
-        if (!g_semas[i].in_use) {
+        if (!g_semas[i].in_use && g_semas[i].waiters == 0) {
             g_semas[i].in_use    = true;
-            g_semas[i].count     = (int32_t)init_val;
-            g_semas[i].max_count = (int32_t)max_val;
-            *(uint64_t *)(uintptr_t)out_sema_ptr = BBIOS_SEMA_HANDLE_BASE + (uint64_t)i;
+            g_semas[i].count     = initial;
+            g_semas[i].max_count = maximum;
+            *(uint32_t *)(uintptr_t)out_sema_ptr = (uint32_t)(BBIOS_SEMA_HANDLE_BASE + (uint64_t)i);
             kern_unlock();
             return BBIOS_ORBIS_OK;
         }
@@ -842,9 +872,11 @@ static uint64_t hle_sceKernelDeleteSema(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    sema_h = (uint32_t)sema_h;
     if (sema_h >= BBIOS_SEMA_HANDLE_BASE && (sema_h - BBIOS_SEMA_HANDLE_BASE) < BBIOS_MAX_SEMAS) {
         kern_lock();
         g_semas[sema_h - BBIOS_SEMA_HANDLE_BASE].in_use = false;
+        wake_sema_waiters();
         kern_unlock();
     }
     return BBIOS_ORBIS_OK;
@@ -855,9 +887,17 @@ static uint64_t hle_sceKernelSignalSema(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    sema_h = (uint32_t)sema_h;
+    signal_cnt = (uint32_t)signal_cnt;
     if (sema_h >= BBIOS_SEMA_HANDLE_BASE && (sema_h - BBIOS_SEMA_HANDLE_BASE) < BBIOS_MAX_SEMAS) {
         kern_lock();
-        g_semas[sema_h - BBIOS_SEMA_HANDLE_BASE].count += (int32_t)signal_cnt;
+        bbios_sema_entry_t *s = &g_semas[sema_h - BBIOS_SEMA_HANDLE_BASE];
+        if (!s->in_use || signal_cnt == 0 || signal_cnt > (uint64_t)(s->max_count - s->count)) {
+            kern_unlock();
+            return BBIOS_ORBIS_ERROR_EINVAL;
+        }
+        s->count += (int32_t)signal_cnt;
+        wake_sema_waiters();
         kern_unlock();
     }
     return BBIOS_ORBIS_OK;
@@ -867,14 +907,57 @@ static uint64_t hle_sceKernelWaitSema(
     uint64_t sema_h, uint64_t need_cnt, uint64_t timo_ptr,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    (void)timo_ptr; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (sema_h >= BBIOS_SEMA_HANDLE_BASE && (sema_h - BBIOS_SEMA_HANDLE_BASE) < BBIOS_MAX_SEMAS) {
-        kern_lock();
-        bbios_sema_entry_t *s = &g_semas[sema_h - BBIOS_SEMA_HANDLE_BASE];
-        if (s->count >= (int32_t)need_cnt) s->count -= (int32_t)need_cnt;
-        kern_unlock();
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
+    sema_h = (uint32_t)sema_h;
+    need_cnt = (uint32_t)need_cnt;
+    if (sema_h < BBIOS_SEMA_HANDLE_BASE || sema_h - BBIOS_SEMA_HANDLE_BASE >= BBIOS_MAX_SEMAS) {
+        return BBIOS_ORBIS_ERROR_EINVAL;
     }
-    return BBIOS_ORBIS_OK;
+    uint32_t *timeout = (uint32_t *)(uintptr_t)timo_ptr;
+    struct timespec deadline = {0};
+    if (timeout) {
+        timespec_get(&deadline, TIME_UTC);
+        deadline.tv_sec += *timeout / 1000000U;
+        deadline.tv_nsec += (long)(*timeout % 1000000U) * 1000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+    kern_lock();
+    bbios_sema_entry_t *s = &g_semas[sema_h - BBIOS_SEMA_HANDLE_BASE];
+    if (!s->in_use || need_cnt == 0 || need_cnt > (uint64_t)s->max_count) {
+        kern_unlock();
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
+    s->waiters++;
+    uint64_t status = BBIOS_ORBIS_OK;
+    while (s->in_use && s->count < (int32_t)need_cnt) {
+#if defined(_WIN32)
+        DWORD wait_ms = INFINITE;
+        if (timeout) {
+            struct timespec now = {0};
+            timespec_get(&now, TIME_UTC);
+            int64_t remain_ns = ((int64_t)deadline.tv_sec - (int64_t)now.tv_sec) * 1000000000LL +
+                                deadline.tv_nsec - now.tv_nsec;
+            wait_ms = remain_ns > 0 ? (DWORD)((remain_ns + 999999LL) / 1000000LL) : 0;
+        }
+        if (SleepConditionVariableCS(&g_sema_changed, &g_kern_lock, wait_ms)) continue;
+        status = GetLastError() == ERROR_TIMEOUT ? BBIOS_ORBIS_ERROR_ETIMEDOUT : BBIOS_ORBIS_ERROR_EINVAL;
+#else
+        int err = timeout ? pthread_cond_timedwait(&g_sema_changed, &g_kern_lock, &deadline)
+                          : pthread_cond_wait(&g_sema_changed, &g_kern_lock);
+        if (!err) continue;
+        status = err == ETIMEDOUT ? BBIOS_ORBIS_ERROR_ETIMEDOUT : BBIOS_ORBIS_ERROR_EINVAL;
+#endif
+        break;
+    }
+    if (!s->in_use) status = BBIOS_ORBIS_ERROR_EINVAL;
+    if (status == BBIOS_ORBIS_OK) s->count -= (int32_t)need_cnt;
+    if (timeout && status == BBIOS_ORBIS_ERROR_ETIMEDOUT) *timeout = 0;
+    s->waiters--;
+    kern_unlock();
+    return status;
 }
 
 static uint64_t hle_sceKernelPollSema(
@@ -882,6 +965,8 @@ static uint64_t hle_sceKernelPollSema(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    sema_h = (uint32_t)sema_h;
+    if ((int32_t)need_cnt <= 0) return BBIOS_ORBIS_ERROR_EINVAL;
     if (sema_h < BBIOS_SEMA_HANDLE_BASE || (sema_h - BBIOS_SEMA_HANDLE_BASE) >= BBIOS_MAX_SEMAS) {
         return BBIOS_ORBIS_ERROR_EINVAL;
     }

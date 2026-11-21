@@ -1,6 +1,7 @@
 #include "../hle/orbis_hle_internal.h"
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 
 /*
@@ -18,7 +19,10 @@ static size_t                         g_symbol_count         = 0;
 static int32_t                        g_sym_to_trace_idx[BBIOS_MAX_HLE_SYMBOLS];
 static bbios_hle_trace_entry_t        g_trace_entries[BBIOS_MAX_HLE_SYMBOLS];
 static size_t                         g_trace_count          = 0;
-static bool                           g_reached_video_or_gnm = false;
+static atomic_bool                    g_reached_video_or_gnm = false;
+#if defined(BBIOS_TRACE_BOOT)
+static atomic_flag                    g_entry_trace_lock = ATOMIC_FLAG_INIT;
+#endif
 
 static char                           g_nid_str_arena[BBIOS_NID_ARENA_CAPACITY];
 static size_t                         g_nid_str_used         = 0;
@@ -116,7 +120,15 @@ int bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, 
     }
 
     if (strncmp(p, "/app0", 5) == 0 && (p[5] == '/' || p[5] == '\\' || p[5] == '\0')) {
-        return join_normalized_path(g_dvdroot_path, p + 5, out_host_path, out_size);
+        const char *relative = p + 5;
+        /* A game may include the asset-root name explicitly under /app0. */
+        const char *component = relative;
+        while (*component == '/' || *component == '\\') component++;
+        if (strncmp(component, "dvdroot_ps4", 11) == 0 &&
+            (component[11] == '/' || component[11] == '\\' || component[11] == '\0')) {
+            relative = component + 11;
+        }
+        return join_normalized_path(g_dvdroot_path, relative, out_host_path, out_size);
     }
     if (strncmp(p, "/dvdroot_ps4", 12) == 0 && (p[12] == '/' || p[12] == '\\' || p[12] == '\0')) {
         return join_normalized_path(g_dvdroot_path, p + 12, out_host_path, out_size);
@@ -312,6 +324,9 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
     }
 
     /* Record chronological call trace & VideoOut / GnmDriver milestone */
+#if defined(BBIOS_TRACE_BOOT)
+    while (atomic_flag_test_and_set_explicit(&g_entry_trace_lock, memory_order_acquire)) {}
+#endif
     int32_t t_idx = g_sym_to_trace_idx[idx];
     if (t_idx < 0 && g_trace_count < BBIOS_MAX_HLE_SYMBOLS) {
         t_idx = (int32_t)g_trace_count++;
@@ -330,8 +345,15 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
     } else if (t_idx >= 0) {
         g_trace_entries[t_idx].call_count++;
     }
+#if defined(BBIOS_TRACE_BOOT)
+    atomic_flag_clear_explicit(&g_entry_trace_lock, memory_order_release);
+#endif
 
     uint64_t entry_rip = ctx->rip;
+#if defined(BBIOS_TRACE_BOOT)
+    extern void bbios_test_boot_hle(uint64_t, const char *, bool, uint64_t);
+    bbios_test_boot_hle(idx, g_symbols[idx].debug_name, false, 0);
+#endif
 
     /* Bridge PS4 System V AMD64 registers -> Host ARM64 HLE C17 function */
     ctx->rax = g_symbols[idx].handler(
@@ -343,6 +365,9 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
         ctx->r9,
         ctx
     );
+#if defined(BBIOS_TRACE_BOOT)
+    bbios_test_boot_hle(idx, g_symbols[idx].debug_name, true, ctx->rax);
+#endif
 
     /*
      * Simulate x86-64 RET unless the handler explicitly redirected control flow

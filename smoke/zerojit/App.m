@@ -19,6 +19,7 @@
     UIButton *_openFolder;
     UIButton *_openLocalFile;
     UIButton *_bootGame;
+    BOOL _bootAttempted;
     NSURL *_documentsURL;
     BOOL _selectingFolder;
     NSURL *_logURL;
@@ -330,7 +331,7 @@
             self->_openFile.enabled = YES;
             self->_openFolder.enabled = YES;
             self->_openLocalFile.enabled = YES;
-            self->_bootGame.enabled = folder && !external && missing.count == 0 &&
+            self->_bootGame.enabled = !self->_bootAttempted && folder && !external && missing.count == 0 &&
                                       digest != nil && failure == nil && count > 0;
         });
     });
@@ -338,6 +339,8 @@
 
 - (void)bootGame:(UIButton *)sender {
     (void)sender;
+    if (_bootAttempted) return;
+    _bootAttempted = YES;
     NSURL *game = [_documentsURL URLByAppendingPathComponent:@"game" isDirectory:YES];
     _bootGame.enabled = NO;
     _openLocalFile.enabled = NO;

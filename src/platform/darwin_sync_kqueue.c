@@ -138,9 +138,9 @@ static bbios_mutex_entry_t  g_mutexes[BBIOS_MAX_SYNC_OBJECTS];
 static bbios_cond_entry_t   g_conds[BBIOS_MAX_SYNC_OBJECTS];
 static bbios_rwlock_entry_t g_rwlocks[BBIOS_MAX_SYNC_OBJECTS];
 static bbios_guest_thread_t g_threads[BBIOS_MAX_GUEST_THREADS];
+static _Thread_local uint64_t t_current_guest_thread_handle = BBIOS_THREAD_HANDLE_BASE;
 
 #if defined(_WIN32)
-static _declspec(thread) uint64_t t_current_guest_thread_handle = BBIOS_THREAD_HANDLE_BASE;
 static BOOL CALLBACK init_table_lock_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_table_lock);
@@ -154,7 +154,6 @@ static void table_unlock(void) {
     LeaveCriticalSection(&g_table_lock);
 }
 #else
-static _Thread_local uint64_t t_current_guest_thread_handle = BBIOS_THREAD_HANDLE_BASE;
 static void table_lock(void) {
     pthread_mutex_lock(&g_table_lock);
 }
@@ -1124,7 +1123,8 @@ uint64_t bbios_thunk_scePthreadCreate(
 
     table_lock();
     int slot = -1;
-    for (int i = 0; i < BBIOS_MAX_GUEST_THREADS; ++i) {
+    /* Slot zero is reserved for the main guest thread's handle. */
+    for (int i = 1; i < BBIOS_MAX_GUEST_THREADS; ++i) {
         if (!g_threads[i].in_use) {
             slot = i;
             break;

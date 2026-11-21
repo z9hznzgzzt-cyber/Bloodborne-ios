@@ -536,6 +536,10 @@ void bbios_cpu_record_hle_call(void) {
 }
 
 void bbios_cpu_record_rip_trace(uint64_t rip) {
+#if defined(BBIOS_TRACE_BOOT)
+    extern void bbios_test_boot_rip(uint64_t rip);
+    bbios_test_boot_rip(rip);
+#endif
     tls_rip_ring[tls_rip_ring_head & BBIOS_RIP_RING_MASK] = rip;
     tls_rip_ring_head++;
     if (tls_rip_ring_count < BBIOS_RIP_RING_SIZE) {
