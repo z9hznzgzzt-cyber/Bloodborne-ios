@@ -23,7 +23,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 #if defined(BBIOS_HAS_AOT_SHARDS)
 extern const bbios_aot_func_entry_t *bbios_aot_get_registry(size_t *out_count);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(BBIOS_NO_AOT_SHARDS)
 extern const bbios_aot_func_entry_t *bbios_aot_get_registry(size_t *out_count) __attribute__((weak_import));
 #endif
 
@@ -65,7 +65,7 @@ bbios_exec_mode_t bbios_cpu_init(bool prefer_jit) {
             bbios_cpu_register_aot_table(shard_table, shard_count);
         }
     }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(BBIOS_NO_AOT_SHARDS)
     if (bbios_aot_get_registry != NULL) {
         size_t shard_count = 0U;
         const bbios_aot_func_entry_t *shard_table = bbios_aot_get_registry(&shard_count);
@@ -152,3 +152,4 @@ int bbios_cpu_step_or_run(bbios_x64_context_t *ctx, size_t max_blocks) {
 
     return BBIOS_STEP_OK;
 }
+

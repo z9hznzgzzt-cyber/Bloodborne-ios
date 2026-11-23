@@ -44,6 +44,7 @@ targets:
           - "BBIOS_AOT_ONLY=1"
           - "BBIOS_ENABLE_JIT=0"
           - "BBIOS_FORCE_AOT_ONLY=1"
+          - "BBIOS_NO_AOT_SHARDS=1"
           - "BBIOS_ENABLE_METALFX=1"
           - "BBIOS_HAS_METAL_BACKEND=1"
     dependencies:
@@ -53,3 +54,4 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: GameController.framework
       - sdk: UIKit.framework
+

@@ -77,6 +77,8 @@ class TestFullStackIosArm64Integration(unittest.TestCase):
                 ]
                 if has_preview:
                     cmd.extend(["-DBBIOS_HAS_AOT_SHARDS=1", f"-I{PREVIEW_DIR}"])
+                else:
+                    cmd.append("-DBBIOS_NO_AOT_SHARDS=1")
                 cmd.extend(["-c", str(src), "-o", str(obj)])
 
                 proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -89,15 +91,8 @@ class TestFullStackIosArm64Integration(unittest.TestCase):
 
             defined_globals: dict[str, str] = {}
             undefined_refs: set[str] = set()
-            optional_registry_is_weak = False
 
             for obj in obj_files:
-                if not has_preview and obj.stem.endswith("_bbcpu_arm64_bridge"):
-                    symbols = subprocess.check_output([nm_bin, "-m", str(obj)], text=True)
-                    optional_registry_is_weak = any(
-                        "weak external _bbios_aot_get_registry" in line
-                        for line in symbols.splitlines()
-                    )
                 nm_proc = subprocess.run([nm_bin, "-g", str(obj)], capture_output=True, text=True, check=True)
                 for line in nm_proc.stdout.splitlines():
                     parts = line.split()
@@ -115,7 +110,6 @@ class TestFullStackIosArm64Integration(unittest.TestCase):
             unresolved_internal = sorted(
                 s for s in undefined_refs
                 if (s.startswith("_bbios_") or s.startswith("_bb_aot_")) and s not in defined_globals
-                and not (s == "_bbios_aot_get_registry" and optional_registry_is_weak)
             )
             self.assertEqual(
                 unresolved_internal,
@@ -133,3 +127,4 @@ class TestFullStackIosArm64Integration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
