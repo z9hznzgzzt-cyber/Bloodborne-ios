@@ -19,10 +19,10 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1986</string>
+    <string>1987</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
-    <!-- Exposes Documents/dvdroot_ps4 and Documents/saves in the iOS Files app & Finder -->
+    <!-- Exposes Documents/games and Documents/saves in the iOS Files app & Finder -->
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>

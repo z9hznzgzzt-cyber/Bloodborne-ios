@@ -282,6 +282,7 @@ struct BloodborneApp: App {
         case 3: bootError = "Falha ao aplicar as realocações de eboot.bin."
         case 4: bootError = "Falha ao preparar a pilha inicial."
         case 7: bootError = "Não foi possível gravar Diagnostico.log no app Arquivos."
+        case 8: bootError = "Faltam arquivos do jogo. Copie a pasta games inteira e atualize a verificação."
         default: bootError = "A execução Zero-JIT foi interrompida. Consulte o log e reabra o app."
         }
         isBootingGame = false
@@ -324,10 +325,13 @@ struct BloodborneApp: App {
                 }
 
                 Section("Arquivos do Jogo (CUSA03173 v1.09)") {
+                    Text("Em Arquivos › No Meu iPhone › Bloodborne iOS, copie a pasta games inteira. Deixe eboot.bin e sce_sys dentro dela e preserve as demais pastas do jogo.")
+                        .font(.caption)
                     switch diagnostics.dumpState {
                     case .ready(let sizeMB, let containerFormat):
                         Label(
-                            String(format: "eboot.bin pronto — %@ (%.1f MB)", containerFormat, sizeMB),
+                            String(format: "Pasta %@ reconhecida · eboot.bin %@ (%.1f MB)",
+                                   diagnostics.gameFolderName, containerFormat, sizeMB),
                             systemImage: "checkmark.seal.fill"
                         )
                         .foregroundColor(.green)
@@ -341,10 +345,13 @@ struct BloodborneApp: App {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Dump não encontrado", systemImage: "folder.badge.questionmark")
                                 .foregroundColor(.orange)
-                            Text("Copie a pasta dvdroot_ps4 (v1.09) pelo app Arquivos do iOS para:\n\(path)")
+                            Text("Falta no local esperado:\n\(path)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                    case .missingGameMetadata(let path):
+                        Label("Pasta do jogo incompleta. Falta:\n\(path)", systemImage: "folder.badge.questionmark")
+                            .foregroundStyle(.orange)
                     case .invalidBinaryFormat:
                         Label("Formato binário inválido em eboot.bin", systemImage: "exclamationmark.triangle.fill")
                             .foregroundColor(.red)

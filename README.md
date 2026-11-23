@@ -46,4 +46,4 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ### Passo 3 — Gerar o `.ipa` via GitHub Actions (`macos-15`)
 1. Suba este projeto para um **repositório privado** na sua conta do GitHub (caso inclua a pasta `generated/aot/` gerada do seu binário; `external/` e `eboot.bin` já estão protegidos no `.gitignore`).
 2. Na aba **Actions**, execute o workflow **"Build Bloodborne iOS (.ipa)"** (`aot_only = ON`).
-3. Baixe o artefato `Bloodborne-iOS-unsigned.ipa`, instale no **iPhone Air (A19 Pro)** via **SideStore / AltStore / Feather** (mantendo o entitlement `increased-memory-limit`) e copie a pasta `dvdroot_ps4` para `Arquivos -> No Meu iPhone -> Bloodborne iOS`.
+3. Baixe e assine o IPA. Depois de instalar e abrir o app, copie a pasta `games` inteira para **Arquivos › No Meu iPhone › Bloodborne iOS**. Na pasta, preserve `eboot.bin`, `sce_sys/param.sfo` e os demais arquivos do dump, incluindo `dvdroot_ps4` se for uma subpasta. A pasta antiga `dvdroot_ps4` no lugar de `games` continua aceita quando contém o executável.

@@ -110,25 +110,34 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
 
     bbios_hle_init(documents);
     bbios_hle_set_boot_logger(bbios_guest_boot_log);
+    char root[1024];
+    if (bbios_hle_find_game_root(documents, root, sizeof(root)) != 0) {
+        bbios_guest_boot_log("Dump ausente | copie a pasta games inteira com games/eboot.bin");
+        bbios_memory_shutdown();
+        atomic_store(&g_log_ready, false);
+        atomic_store(&g_session_started, false);
+        return 2;
+    }
     char binary[1200];
-    const int length = snprintf(binary, sizeof(binary), "%s/eboot.bin", bbios_hle_get_dvdroot_path());
+    const int length = snprintf(binary, sizeof(binary), "%s/eboot.bin", root);
     bbios_guest_boot_log("Caminho solicitado para o eboot:");
     bbios_guest_boot_log(binary);
     char metadata[1200];
     int metadata_status = bbios_hle_translate_orbis_path("/app0/sce_sys/param.sfo", metadata, sizeof(metadata));
     FILE *param = metadata_status == 0 ? fopen(metadata, "rb") : NULL;
+    bool metadata_ready = false;
     if (!param) {
         bbios_guest_boot_log("/app0/sce_sys/param.sfo | nao foi possivel abrir");
     } else {
         unsigned char header[4];
-        const bool read = fread(header, 1, sizeof(header), param) == sizeof(header);
+        metadata_ready = fread(header, 1, sizeof(header), param) == sizeof(header);
         fclose(param);
-        bbios_guest_boot_log(read ? "/app0/sce_sys/param.sfo | leitura OK" :
+        bbios_guest_boot_log(metadata_ready ? "/app0/sce_sys/param.sfo | leitura OK" :
                                     "/app0/sce_sys/param.sfo | leitura incompleta");
     }
     bbios_x64_context_t context;
     bbios_reloc_stats_t relocations = {0};
-    const int result = (length < 0 || (size_t)length >= sizeof(binary)) ? 2 :
+    const int result = !metadata_ready ? 8 : (length < 0 || (size_t)length >= sizeof(binary)) ? 2 :
         bbios_guest_boot_prepare(binary, &context, &relocations);
     if (result != 0) {
         bbios_memory_shutdown();

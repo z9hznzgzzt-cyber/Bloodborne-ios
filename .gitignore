@@ -11,6 +11,7 @@ DerivedData/
 
 # Upstream checkout & copyrighted game dumps (never commit!)
 external/
+games/
 dvdroot_ps4/
 saves/
 *.pkg

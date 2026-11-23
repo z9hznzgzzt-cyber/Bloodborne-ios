@@ -103,6 +103,7 @@ void                            bbios_hle_set_boot_logger(void (*logger)(const c
 const char                     *bbios_hle_get_dvdroot_path(void);
 const char                     *bbios_hle_get_savedata_path(void);
 const char                     *bbios_hle_get_documents_path(void);
+int                             bbios_hle_find_game_root(const char *documents, char *out_path, size_t out_size);
 int                             bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, size_t out_size);
 
 typedef struct bbios_gnm_compute_queue {

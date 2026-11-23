@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /*
  * Orbis Universal 701-NID Trampoline Dispatcher & Call Trace Telemetry
@@ -27,6 +28,7 @@ static size_t                         g_nid_str_used         = 0;
 
 static char                           g_documents_path[1024] = {0};
 static char                           g_dvdroot_path[1024]   = {0};
+static char                           g_asset_root[1024]     = {0};
 static char                           g_savedata_path[1024]  = {0};
 static bbios_guest_thread_runner_fn_t g_thread_runner        = NULL;
 static bbios_guest_compar_runner_fn_t g_compar_runner        = NULL;
@@ -112,6 +114,40 @@ static int join_normalized_path(const char *root, const char *suffix, char *out_
     return 0;
 }
 
+static unsigned host_path_type(const char *path) {
+#if defined(_WIN32)
+    struct __stat64 info;
+    if (_stat64(path, &info) != 0) return 0;
+#else
+    struct stat info;
+    if (stat(path, &info) != 0) return 0;
+#endif
+    return (unsigned)info.st_mode & 0170000U;
+}
+
+int bbios_hle_find_game_root(const char *documents, char *out_path, size_t out_size) {
+    const char *const candidates[] = {"games", "dvdroot_ps4"};
+    char executable[1200];
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (join_normalized_path(documents, candidates[i], out_path, out_size) == 0 &&
+            join_normalized_path(out_path, "eboot.bin", executable, sizeof(executable)) == 0 &&
+            host_path_type(executable) == 0100000U) return 0;
+    }
+    if (out_path && out_size) out_path[0] = '\0';
+    return -1;
+}
+
+static int join_app_path(const char *relative, char *out_path, size_t out_size) {
+    const int result = join_normalized_path(g_dvdroot_path, relative, out_path, out_size);
+    if (result != 0 || strcmp(g_dvdroot_path, g_asset_root) == 0 || host_path_type(out_path)) return result;
+    char nested[2048];
+    if (join_normalized_path(g_asset_root, relative, nested, sizeof(nested)) == 0 &&
+        host_path_type(nested) && strlen(nested) < out_size) {
+        memcpy(out_path, nested, strlen(nested) + 1);
+    }
+    return 0;
+}
+
 int bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, size_t out_size) {
     if (!orbis_path || !out_host_path || out_size == 0 || orbis_path[0] == '\0') {
         return -1;
@@ -129,15 +165,15 @@ int bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, 
         while (*component == '/' || *component == '\\') component++;
         if (strncmp(component, "dvdroot_ps4", 11) == 0 &&
             (component[11] == '/' || component[11] == '\\' || component[11] == '\0')) {
-            relative = component + 11;
+            return join_normalized_path(g_asset_root, component + 11, out_host_path, out_size);
         }
-        return join_normalized_path(g_dvdroot_path, relative, out_host_path, out_size);
+        return join_app_path(relative, out_host_path, out_size);
     }
     if (strncmp(p, "/dvdroot_ps4", 12) == 0 && (p[12] == '/' || p[12] == '\\' || p[12] == '\0')) {
-        return join_normalized_path(g_dvdroot_path, p + 12, out_host_path, out_size);
+        return join_normalized_path(g_asset_root, p + 12, out_host_path, out_size);
     }
     if (strncmp(p, "dvdroot_ps4", 11) == 0 && (p[11] == '/' || p[11] == '\\' || p[11] == '\0')) {
-        return join_normalized_path(g_dvdroot_path, p + 11, out_host_path, out_size);
+        return join_normalized_path(g_asset_root, p + 11, out_host_path, out_size);
     }
     if (strncmp(p, "/savedata0", 10) == 0 && (p[10] == '/' || p[10] == '\\' || p[10] == '\0')) {
         return join_normalized_path(g_savedata_path, p + 10, out_host_path, out_size);
@@ -154,7 +190,7 @@ int bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, 
     }
 
     if (p[0] != '/' && !(p[0] != '\0' && p[1] == ':')) {
-        return join_normalized_path(g_dvdroot_path, p, out_host_path, out_size);
+        return join_app_path(p, out_host_path, out_size);
     }
 
     return -1;
@@ -180,6 +216,13 @@ void bbios_hle_init(const char *ios_documents_dir) {
         snprintf(g_documents_path, sizeof(g_documents_path), ".");
         snprintf(g_dvdroot_path, sizeof(g_dvdroot_path), "./dvdroot_ps4");
         snprintf(g_savedata_path, sizeof(g_savedata_path), "./saves/CUSA03173");
+    }
+    if (bbios_hle_find_game_root(g_documents_path, g_dvdroot_path, sizeof(g_dvdroot_path)) != 0) {
+        join_normalized_path(g_documents_path, "dvdroot_ps4", g_dvdroot_path, sizeof(g_dvdroot_path));
+    }
+    if (join_normalized_path(g_dvdroot_path, "dvdroot_ps4", g_asset_root, sizeof(g_asset_root)) != 0 ||
+        host_path_type(g_asset_root) != 0040000U) {
+        snprintf(g_asset_root, sizeof(g_asset_root), "%s", g_dvdroot_path);
     }
 
     /* Reset subsystem tables cleanly before registering NIDs */

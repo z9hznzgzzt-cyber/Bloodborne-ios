@@ -3,6 +3,7 @@ import Foundation
 public enum DumpValidationState: Equatable {
     case missingFolder(expectedPath: String)
     case missingEboot(expectedPath: String)
+    case missingGameMetadata(expectedPath: String)
     case encryptedRetailSelfDetected
     case invalidBinaryFormat
     case ready(ebootSizeMB: Double, containerFormat: String)
@@ -48,6 +49,7 @@ public struct SystemDiagnostics {
     public let staticAOTActive: Bool
     public let jitActive: Bool
     public let dumpState: DumpValidationState
+    public let gameFolderName: String
 }
 
 public enum GameDumpValidator {
@@ -58,11 +60,18 @@ public enum GameDumpValidator {
     /// Inspects device RAM/Jetsam tiers (including 12 GB iPhone Air A19 Pro) and Bloodborne v1.09 dump state.
     public static func inspectEnvironment() -> SystemDiagnostics {
         let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dvdrootURL = docsURL.appendingPathComponent("dvdroot_ps4", isDirectory: true)
-        let ebootURL = dvdrootURL.appendingPathComponent("eboot.bin", isDirectory: false)
+        var path = [CChar](repeating: 0, count: 1024)
+        let found = docsURL.path.withCString { documents in
+            path.withUnsafeMutableBufferPointer {
+                bbios_hle_find_game_root(documents, $0.baseAddress, $0.count) == 0
+            }
+        }
+        let rootPath = found ? path.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } :
+            docsURL.appendingPathComponent("games", isDirectory: true).path
+        let gameURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let ebootURL = gameURL.appendingPathComponent("eboot.bin", isDirectory: false)
 
-        // Ensure directories exist so they show up immediately in the iOS Files app & Finder
-        try? FileManager.default.createDirectory(at: dvdrootURL, withIntermediateDirectories: true)
+        // Leave the game folder for the user to copy as a whole.
         let savesURL = docsURL.appendingPathComponent("saves/CUSA03173", isDirectory: true)
         try? FileManager.default.createDirectory(at: savesURL, withIntermediateDirectories: true)
 
@@ -80,7 +89,14 @@ public enum GameDumpValidator {
             : MemoryDeviceTier.classify(physicalRAMBytes: reportedPhysical)
         let effectiveDirect = stats.recommended_direct_bytes > 0 ? stats.recommended_direct_bytes : pools.directBytes
         let effectiveFlex = stats.recommended_flex_bytes > 0 ? stats.recommended_flex_bytes : pools.flexibleBytes
-        let dumpState = validateEboot(at: ebootURL, dvdrootPath: dvdrootURL.path)
+        let executable = validateEboot(at: ebootURL, dvdrootPath: gameURL.path)
+        var dumpState = executable
+        if case .ready = executable {
+            let metadata = gameURL.appendingPathComponent("sce_sys/param.sfo").path
+            if !FileManager.default.isReadableFile(atPath: metadata) {
+                dumpState = .missingGameMetadata(expectedPath: metadata)
+            }
+        }
 
         return SystemDiagnostics(
             physicalRAMGB: Double(reportedPhysical) / 1_073_741_824.0,
@@ -91,7 +107,8 @@ public enum GameDumpValidator {
             hasIncreasedMemoryEntitlement: stats.has_increased_memory_limit,
             staticAOTActive: true,
             jitActive: bbios_ios_is_jit_available(),
-            dumpState: dumpState
+            dumpState: dumpState,
+            gameFolderName: gameURL.lastPathComponent
         )
     }
 

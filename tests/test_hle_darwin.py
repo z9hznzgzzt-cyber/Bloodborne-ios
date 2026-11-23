@@ -771,9 +771,16 @@ int main(int argc, char **argv) {
     if (!bbios_hle_try_dispatch(&ctx) || ctx.rax) return 63;
 
     char short_asset_path[1024], explicit_asset_path[1024];
+    const char asset_suffix[] = "/games/dvdroot_ps4/sound/test.rpc";
+    const char executable_suffix[] = "/games/eboot.bin";
     if (bbios_hle_translate_orbis_path("/app0/sound/test.rpc", short_asset_path, sizeof(short_asset_path)) ||
         bbios_hle_translate_orbis_path("/app0/dvdroot_ps4/sound/test.rpc", explicit_asset_path, sizeof(explicit_asset_path)) ||
-        strcmp(short_asset_path, explicit_asset_path) != 0) return 64;
+        strcmp(short_asset_path, explicit_asset_path) != 0 ||
+        strlen(short_asset_path) < sizeof(asset_suffix) - 1 ||
+        strcmp(short_asset_path + strlen(short_asset_path) - (sizeof(asset_suffix) - 1), asset_suffix) ||
+        bbios_hle_translate_orbis_path("/app0/eboot.bin", short_asset_path, sizeof(short_asset_path)) ||
+        strlen(short_asset_path) < sizeof(executable_suffix) - 1 ||
+        strcmp(short_asset_path + strlen(short_asset_path) - (sizeof(executable_suffix) - 1), executable_suffix)) return 64;
 
     /* Dispatch sceVideoOutOpen via GOT & verify milestone flag + call trace */
     if (bbios_hle_reached_video_or_gnm()) return 23;
@@ -1223,6 +1230,10 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
             synth_fself.write_bytes(build_synthetic_Compressed_fself())
             docs_dir = tmp_path / "Documents"
             docs_dir.mkdir(parents=True, exist_ok=True)
+            assets = docs_dir / "games" / "dvdroot_ps4" / "sound"
+            assets.mkdir(parents=True)
+            (docs_dir / "games" / "eboot.bin").touch()
+            (assets / "test.rpc").touch()
 
             harness_c = tmp_path / "harness.c"
             harness_c.write_text(NATIVE_HARNESS_C, encoding="utf-8")
