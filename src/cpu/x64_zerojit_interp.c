@@ -2460,7 +2460,7 @@ static int interp_step_0f(
                 } else {
                     return interp_trap(ctx, BBIOS_TRAP_UNDECODED_INST);
                 }
-    }
+            }
 
             bbios_vec256_t *dst = &ctx->ymm[m.reg & 15U];
             memcpy(dst->u8, out.u8, vbytes);

@@ -534,7 +534,7 @@ static uint64_t hle_sceRtcConvertTick(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if(in_tick_ptr == 0 || out_tick_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    if (in_tick_ptr == 0 || out_tick_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
     *(uint64_t *)(uintptr_t)out_tick_ptr = *(const uint64_t *)(uintptr_t)in_tick_ptr;
     return BBIOS_ORBIS_OK;
 }

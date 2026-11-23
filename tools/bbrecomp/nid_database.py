@@ -387,7 +387,7 @@ SYSTEM_MEDIA_IO_CANDIDATES: Tuple[str, ...] = (
     "sceFiosFileGetSize", "sceFiosFileGetSizeSync", "sceFiosFileRead", "sceFiosFileReadSync",
     "sceFiosFileWrite", "sceFiosFileWriteSync", "sceFiosFileDelete", "sceFiosFileDeleteSync",
     "sceFiosDirectoryCreate", "sceFiosDirectoryCreateSync", "sceFiosDirectoryDelete", "sceFiosDirectoryDeleteSync",
-"sceFiosRename", "sceFiosRenameSync", "sceFiosResolve", "sceFiosResolveSync",
+    "sceFiosRename", "sceFiosRenameSync", "sceFiosResolve", "sceFiosResolveSync",
     "sceFiosOpWait", "sceFiosOpWaitUntil", "sceFiosOpIsDone", "sceFiosOpDelete", "sceFiosOpCancel",
     "sceFiosOpGetError", "sceFiosOpGetActualCount", "sceFiosOpSyncWait", "sceFiosOpSyncWaitForIO",
     "sceFiosArchiveGetMountBufferSize", "sceFiosArchiveGetMountBufferSizeSync",

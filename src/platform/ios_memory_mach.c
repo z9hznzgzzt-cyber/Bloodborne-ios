@@ -533,7 +533,7 @@ static bool stream_file_range(FILE *fp, uint64_t file_offset, uint8_t *dst, uint
     return true;
 }
 
-intbbios_load_fself_or_elf_eboot(const char *eboot_path, uint8_t **out_image_base, uint64_t *out_entry_rip) {
+int bbios_load_fself_or_elf_eboot(const char *eboot_path, uint8_t **out_image_base, uint64_t *out_entry_rip) {
     if (!eboot_path || eboot_path[0] == '\0') {
         return BBIOS_LOAD_ERR_IO;
     }

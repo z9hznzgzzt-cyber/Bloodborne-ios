@@ -440,7 +440,7 @@ void bbios_aot_indirect_call(
                                        (ctx->guest_image_base == NULL && dispatch_rip >= 0x100000ULL);
                 if (!has_mapped_code) {
                     if (return_rip != 0ULL && ctx->rsp == pushed_rsp && pushed_rsp != caller_entry_rsp) {
-                        ctx->rip= safe_pop_u64(ctx->rsp);
+                        ctx->rip = safe_pop_u64(ctx->rsp);
                         ctx->rsp += 8ULL;
                     }
                     break;

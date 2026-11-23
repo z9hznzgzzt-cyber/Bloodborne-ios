@@ -12,6 +12,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from tests import ios_target_flags
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = REPO_ROOT / "include"
 PLATFORM_DIR = REPO_ROOT / "src" / "platform"
@@ -905,7 +907,7 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
             "realloc",
             "posix_memalign",
             "aligned_alloc",
-        "_Znwm",
+            "_Znwm",
             "_Znam",
             "_ZdlPv",
             "_ZdaPv",
@@ -1152,7 +1154,7 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
                 obj = tmp_path / f"{src.stem}.o"
                 cmd = [
                     clang_bin,
-                    "--target=arm64-apple-ios17.0",
+                    *ios_target_flags("17.0"),
                     "-std=c17",
                     "-Wall",
                     "-Wextra",

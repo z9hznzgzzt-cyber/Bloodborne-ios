@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import ios_target_flags
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INCLUDE_DIR = REPO_ROOT / "include" / "bbios"
@@ -321,7 +323,7 @@ class TestCpuRuntimeCompilationAndExecution(unittest.TestCase):
                 obj_out = tmp / (Path(src).stem + ".arm64.o")
                 cmd = [
                     clang,
-                    "--target=arm64-apple-ios18.0",
+                    *ios_target_flags("18.0"),
                     "-std=c17",
                     "-Wall",
                     "-Wextra",

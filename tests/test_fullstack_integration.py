@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests import ios_target_flags
+
 from tests.test_hle_darwin import MOCK_DARWIN_IOS_HEADERS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -47,7 +49,7 @@ class TestFullStackIosArm64Integration(unittest.TestCase):
             with (sdk_inc / "stdlib.h").open("a", encoding="utf-8") as fp:
                 fp.write(
                     "\nchar *getenv(const char *name);\n"
-              "void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));\n"
+                    "void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));\n"
                 )
             with (sdk_inc / "string.h").open("a", encoding="utf-8") as fp:
                 fp.write("\nvoid *memmove(void *dst, const void *src, size_t n);\n")
@@ -59,7 +61,7 @@ class TestFullStackIosArm64Integration(unittest.TestCase):
                 obj = tmp_path / f"{idx:02d}_{src.stem}.o"
                 cmd = [
                     clang_bin,
-                    "--target=arm64-apple-ios17.0",
+                    *ios_target_flags("17.0"),
                     "-std=c17",
                     "-O2",
                     "-fno-fast-math",

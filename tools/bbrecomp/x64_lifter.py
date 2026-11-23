@@ -772,7 +772,7 @@ def decode_and_lift_one(
                 sz = p - start
                 op = _finalize_modrm(raw_m, inst_rva, sz, fs_seg)
                 if opcode in (0x88, 0x89):
-                    stmt = _write_rm_stmt(op, bits,has_rex, _read_gpr_expr(op.reg, bits, has_rex))
+                    stmt = _write_rm_stmt(op, bits, has_rex, _read_gpr_expr(op.reg, bits, has_rex))
                 else:
                     stmt = _write_gpr_stmt(op.reg, bits, has_rex, _read_rm_expr(op, bits, has_rex))
                 return DecodedInstruction(inst_rva, sz, bytes(code[start:p]).hex(), "mov", True, [stmt])

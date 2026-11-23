@@ -7,6 +7,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from tests import ios_target_flags
+
 from scripts.orbis_nid_thunk_gen import (
     ELF64_MAGIC,
     PT_LOAD,
@@ -444,7 +446,7 @@ class TestBbrecompSuite(unittest.TestCase):
                 proc = subprocess.run(
                     [
                         clang,
-                        "--target=arm64-apple-ios17.0",
+                        *ios_target_flags("17.0"),
                         "-std=c17",
                         "-fno-fast-math",
                         "-O2",
@@ -522,7 +524,7 @@ class TestBbrecompSuite(unittest.TestCase):
                 proc = subprocess.run(
                     [
                         clang,
-                        "--target=arm64-apple-ios17.0",
+                        *ios_target_flags("17.0"),
                         "-std=c17",
                         "-fno-fast-math",
                         "-Wall",
