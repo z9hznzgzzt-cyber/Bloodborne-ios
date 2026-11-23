@@ -122,11 +122,6 @@ bool tile_linear_to_gnm_morton(const void *linear_src,
                                uint32_t    height_elements,
                                uint32_t    bytes_per_element) noexcept;
 
-/* PS4 PM4 Type-3 command buffer scan for windows-v1.9.8.6 rewrite hazard barriers */
-uint32_t scan_gnm_pm4_packets(const uint32_t *dcb_words,
-                              size_t          word_count,
-                              uint32_t       *out_hazard_barriers) noexcept;
-
 } // namespace bbios::gpu
 
 #endif /* BBIOS_V1986_SHADER_FIXES_H */

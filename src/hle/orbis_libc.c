@@ -1691,6 +1691,20 @@ static uint64_t hle_math_dinkum_fsin(
     return 0ULL;
 }
 
+static uint64_t hle_math_dinkum_flog(
+    uint64_t base_flag, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        float x = ctx->ymm[0].f32[0];
+        float result = (int32_t)base_flag == 0 ? logf(x) : log10f(x);
+        ctx->ymm[0].u64[0] = 0;
+        ctx->ymm[0].f32[0] = result;
+    }
+    return 0;
+}
+
 /* =========================================================================
  * 7b. Sony / Dinkumware Locale & Ctype Tables (_Getpctype / _Getptolower / _Getptoupper)
  * ========================================================================= */
@@ -1954,6 +1968,7 @@ void bbios_register_libc_nids(void) {
     bbios_hle_register_nid("libc", "2WE3BTYVwKM", "cos", hle_math_cos);
     bbios_hle_register_nid("libc", "cCXjU72Z0Ow", "_Sin", hle_math_dinkum_sin);
     bbios_hle_register_nid("libc", "ZtjspkJQ+vw", "_FSin", hle_math_dinkum_fsin);
+    bbios_hle_register_nid("libc", "jjjRS7l1MPM", "_FLog", hle_math_dinkum_flog);
     bbios_hle_register_nid("libc", "ZE6RNL+eLbk", "tanf", hle_math_tanf);
     bbios_hle_register_nid("libc", "T7uyNqP7vQA", "tan", hle_math_tan);
     bbios_hle_register_nid("libc", "QI-x0SL8jhw", "acosf", hle_math_acosf);

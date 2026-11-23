@@ -1,4 +1,21 @@
+# Build & Xcode artifacts
 build/
-*.xcodeproj/
-__pycache__/
+build-ios/
+build-xcode/
+generated/aot/
+Payload/
 *.ipa
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Upstream checkout & copyrighted game dumps (never commit!)
+external/
+dvdroot_ps4/
+saves/
+*.pkg
+eboot.bin
+
+# Python cache
+__pycache__/
+*.py[cod]

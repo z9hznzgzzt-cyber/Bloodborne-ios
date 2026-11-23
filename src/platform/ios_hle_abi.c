@@ -20,9 +20,7 @@ static int32_t                        g_sym_to_trace_idx[BBIOS_MAX_HLE_SYMBOLS];
 static bbios_hle_trace_entry_t        g_trace_entries[BBIOS_MAX_HLE_SYMBOLS];
 static size_t                         g_trace_count          = 0;
 static atomic_bool                    g_reached_video_or_gnm = false;
-#if defined(BBIOS_TRACE_BOOT)
 static atomic_flag                    g_entry_trace_lock = ATOMIC_FLAG_INIT;
-#endif
 
 static char                           g_nid_str_arena[BBIOS_NID_ARENA_CAPACITY];
 static size_t                         g_nid_str_used         = 0;
@@ -32,6 +30,11 @@ static char                           g_dvdroot_path[1024]   = {0};
 static char                           g_savedata_path[1024]  = {0};
 static bbios_guest_thread_runner_fn_t g_thread_runner        = NULL;
 static bbios_guest_compar_runner_fn_t g_compar_runner        = NULL;
+static void (*g_boot_log)(const char *);
+
+void bbios_hle_set_boot_logger(void (*logger)(const char *)) {
+    g_boot_log = logger;
+}
 
 void bbios_hle_set_guest_thread_runner(bbios_guest_thread_runner_fn_t runner) {
     g_thread_runner = runner;
@@ -324,11 +327,10 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
     }
 
     /* Record chronological call trace & VideoOut / GnmDriver milestone */
-#if defined(BBIOS_TRACE_BOOT)
     while (atomic_flag_test_and_set_explicit(&g_entry_trace_lock, memory_order_acquire)) {}
-#endif
     int32_t t_idx = g_sym_to_trace_idx[idx];
-    if (t_idx < 0 && g_trace_count < BBIOS_MAX_HLE_SYMBOLS) {
+    const bool first_call = t_idx < 0 && g_trace_count < BBIOS_MAX_HLE_SYMBOLS;
+    if (first_call) {
         t_idx = (int32_t)g_trace_count++;
         g_sym_to_trace_idx[idx]             = t_idx;
         g_trace_entries[t_idx].module_name  = g_symbols[idx].module_name;
@@ -345,9 +347,14 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
     } else if (t_idx >= 0) {
         g_trace_entries[t_idx].call_count++;
     }
-#if defined(BBIOS_TRACE_BOOT)
     atomic_flag_clear_explicit(&g_entry_trace_lock, memory_order_release);
-#endif
+    if (first_call && g_boot_log && g_symbols[idx].debug_name &&
+        strcmp(g_symbols[idx].debug_name, "auto_stub:libkernel:WFcfL2lzido") == 0) {
+        g_boot_log("HLE pendente | sceKernelQueryMemoryProtection");
+    } else if (first_call && g_boot_log && g_symbols[idx].debug_name &&
+               strcmp(g_symbols[idx].debug_name, "sceGnmDingDong") == 0) {
+        g_boot_log("GNM | notificacao de fila de computacao");
+    }
 
     uint64_t entry_rip = ctx->rip;
 #if defined(BBIOS_TRACE_BOOT)

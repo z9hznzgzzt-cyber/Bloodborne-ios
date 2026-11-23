@@ -245,7 +245,16 @@ int bbios_memory_init(uint64_t requested_direct_bytes, uint64_t requested_flex_b
         g_mem.jetsam_budget = status.ullAvailPhys;
     }
     g_mem.has_increased_limit = true;
-    void *base = VirtualAlloc(NULL, (SIZE_T)direct_size, MEM_RESERVE, PAGE_NOACCESS);
+    /* GPU descriptors encode byte addresses as 32-bit values in 256-byte units. */
+    const uint64_t gpu_address_limit = 1ULL << 40;
+    void *base = NULL;
+    if (direct_size <= gpu_address_limit) {
+        for (uint64_t hint = BBIOS_GUEST_BASE_HINT; hint <= gpu_address_limit - direct_size;
+             hint += BBIOS_GUEST_BASE_HINT) {
+            base = VirtualAlloc((void *)(uintptr_t)hint, (SIZE_T)direct_size, MEM_RESERVE, PAGE_NOACCESS);
+            if (base) break;
+        }
+    }
     if (!base) {
         return -1;
     }
@@ -524,7 +533,7 @@ static bool stream_file_range(FILE *fp, uint64_t file_offset, uint8_t *dst, uint
     return true;
 }
 
-int bbios_load_fself_or_elf_eboot(const char *eboot_path, uint8_t **out_image_base, uint64_t *out_entry_rip) {
+intbbios_load_fself_or_elf_eboot(const char *eboot_path, uint8_t **out_image_base, uint64_t *out_entry_rip) {
     if (!eboot_path || eboot_path[0] == '\0') {
         return BBIOS_LOAD_ERR_IO;
     }

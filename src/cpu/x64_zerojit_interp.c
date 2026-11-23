@@ -1096,8 +1096,8 @@ static int interp_step_0f38(
         return interp_ok(ctx, next_rip);
     }
 
-    /* (V)PSHUFB (`66 0F 38 00`), (V)PTEST (`66 0F 38 17`), (V)PMULLD (`66 0F 38 40`) */
-    if (op_size_16 && (op3 == 0x00U || op3 == 0x17U || op3 == 0x40U)) {
+    /* (V)PSHUFB, (V)PHADDD, (V)PTEST, (V)PMULLD */
+    if (op_size_16 && (op3 == 0x00U || op3 == 0x02U || op3 == 0x17U || op3 == 0x40U)) {
         bbios_modrm_t m;
         decode_modrm(ctx, code, pos, rex_r, rex_x, rex_b, &m);
         uint64_t next_rip = ctx->rip + (*pos);
@@ -1133,6 +1133,13 @@ static int interp_step_0f38(
                     uint8_t ctl = rhs.u8[base + i];
                     res.u8[base + i] = ((ctl & 0x80U) != 0U) ? 0U : src1.u8[base + (ctl & 0x0FU)];
                 }
+            }
+        } else if (op3 == 0x02U) { /* (V)PHADDD */
+            for (size_t base = 0U; base < vbytes / 4U; base += 4U) {
+                res.u32[base] = src1.u32[base] + src1.u32[base + 1U];
+                res.u32[base + 1U] = src1.u32[base + 2U] + src1.u32[base + 3U];
+                res.u32[base + 2U] = rhs.u32[base] + rhs.u32[base + 1U];
+                res.u32[base + 3U] = rhs.u32[base + 2U] + rhs.u32[base + 3U];
             }
         } else { /* (V)PMULLD */
             size_t dwords = vbytes / 4U;
@@ -2453,7 +2460,7 @@ static int interp_step_0f(
                 } else {
                     return interp_trap(ctx, BBIOS_TRAP_UNDECODED_INST);
                 }
-            }
+    }
 
             bbios_vec256_t *dst = &ctx->ymm[m.reg & 15U];
             memcpy(dst->u8, out.u8, vbytes);

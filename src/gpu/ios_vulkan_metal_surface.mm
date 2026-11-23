@@ -1,4 +1,7 @@
 #import "bbios/bbios_gpu_metal.h"
+#include "bbios/bbios_guest_boot.h"
+#include <cstdio>
+#include "bbios/gnm_pm4.h"
 #import "metalfx_upscaler.h"
 #include "v1986_shader_fixes.h"
 
@@ -7,6 +10,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
 #include <TargetConditionals.h>
+#include <mach/mach.h>
 
 #if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
 #import <QuartzCore/CAMetalDisplayLink.h>
@@ -116,6 +120,15 @@ std::mutex              g_gpu_mutex;
 BBIosGpuRuntimeState    g_gpu;
 std::atomic<uint64_t>   g_submitted_gnm_packets{0};
 std::atomic<uint64_t>   g_gnm_hazard_barriers{0};
+std::atomic<bool>       g_logged_gnm_wait{false};
+
+bool read_gnm_wait_word(void *, bool memory, uint64_t address, uint32_t *value) {
+    if (!memory) return false;
+    vm_size_t bytes_read = 0;
+    return vm_read_overwrite(mach_task_self(), static_cast<vm_address_t>(address),
+                             sizeof(*value), reinterpret_cast<vm_address_t>(value),
+                             &bytes_read) == KERN_SUCCESS && bytes_read == sizeof(*value);
+}
 
 uint32_t sanitize_promotion_fps(uint32_t requested_fps) noexcept {
     if (requested_fps == 0u) {
@@ -402,30 +415,40 @@ extern "C" int bbios_gpu_submit_gnm_command_buffers(uint32_t            count,
                                                     const uint32_t     *dcb_sizes_bytes,
                                                     const void *const  *ccb_ptrs,
                                                     const uint32_t     *ccb_sizes_bytes) {
-    (void)ccb_ptrs;
-    (void)ccb_sizes_bytes;
     if (count == 0u) {
         return 0;
     }
-    if (!dcb_ptrs || !dcb_sizes_bytes) {
+    if (!dcb_ptrs || !dcb_sizes_bytes || (!ccb_ptrs != !ccb_sizes_bytes)) {
         return -1;
     }
 
-    uint64_t total_packets  = 0u;
-    uint64_t total_barriers = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (!dcb_ptrs[i] || dcb_sizes_bytes[i] < sizeof(uint32_t)) {
-            continue;
-        }
-        uint32_t barriers = 0u;
-        const auto *words = static_cast<const uint32_t *>(dcb_ptrs[i]);
-        total_packets += bbios::gpu::scan_gnm_pm4_packets(
-            words, dcb_sizes_bytes[i] / sizeof(uint32_t), &barriers);
-        total_barriers += barriers;
+    bbios_pm4_stats_t draw = {}, constant = {};
+    if (!bbios_gnm_scan_buffers(count, dcb_ptrs, dcb_sizes_bytes, &draw) ||
+        (ccb_ptrs && !bbios_gnm_scan_buffers(count, ccb_ptrs, ccb_sizes_bytes, &constant))) {
+        return -1;
     }
 
-    g_submitted_gnm_packets.fetch_add(total_packets, std::memory_order_relaxed);
-    g_gnm_hazard_barriers.fetch_add(total_barriers, std::memory_order_relaxed);
+    g_submitted_gnm_packets.fetch_add(draw.packets + constant.packets, std::memory_order_relaxed);
+    g_gnm_hazard_barriers.fetch_add(draw.barriers + constant.barriers, std::memory_order_relaxed);
+    // The initial boot wait is a diagnostic until the queue can suspend and resume it.
+    if (!g_logged_gnm_wait.load(std::memory_order_relaxed)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (dcb_sizes_bytes[i] == 0) continue;
+            const auto *packet = static_cast<const uint32_t *>(dcb_ptrs[i]);
+            const uint32_t header = packet[0];
+            if (header >> 30 == 3 && ((header >> 8) & 0xffU) == 0x3c &&
+                !g_logged_gnm_wait.exchange(true, std::memory_order_relaxed)) {
+                const size_t words = ((header >> 16) & 0x3fffU) + 2U;
+                const auto result = bbios_pm4_poll_wait_reg_mem(packet, words, read_gnm_wait_word, nullptr);
+                NSLog(@"GNM WAIT_REG_MEM | first poll=%s", bbios_pm4_wait_result_name(result));
+                char line[160];
+                snprintf(line, sizeof(line), "Submissao PM4 validada | bytes=%u | WAIT_REG_MEM=%s",
+                         dcb_sizes_bytes[i], bbios_pm4_wait_result_name(result));
+                bbios_guest_boot_log(line);
+            }
+            break;
+        }
+    }
     return 0;
 }
 
@@ -461,6 +484,7 @@ extern "C" void bbios_gpu_present_frame(void) {
 extern "C" void bbios_gpu_shutdown(void) {
     std::lock_guard<std::mutex> lock(g_gpu_mutex);
     stop_promotion_display_links_locked();
+    g_logged_gnm_wait.store(false, std::memory_order_relaxed);
     g_gpu.metalfxUpscaler.shutdown();
     BBIOS_MM_RELEASE(g_gpu.presentQueue);
     BBIOS_MM_RELEASE(g_gpu.device);

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 100% Sideload-Friendly (Zero-JIT Static AOT): No dynamic-codesigning or get-task-allow required -->
+    <!-- Unlocks Jetsam budget (~8.5+ GB on 12 GB iPhone Air A19 Pro; ~5.8 GB on 8 GB devices) -->
+    <key>com.apple.developer.kernel.increased-memory-limit</key>
+    <true/>
+    <!-- Allows large 64-bit guest canonical address reservations matching Orbis memory map -->
+    <key>com.apple.developer.kernel.extended-virtual-addressing</key>
+    <true/>
+</dict>
+</plist>

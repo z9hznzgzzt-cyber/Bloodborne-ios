@@ -98,11 +98,22 @@ const bbios_hle_symbol_t       *bbios_hle_get_symbol_at(size_t index);
 size_t                          bbios_hle_get_unique_called_count(void);
 const bbios_hle_trace_entry_t  *bbios_hle_get_unique_called_at(size_t idx);
 bool                            bbios_hle_reached_video_or_gnm(void);
+void                            bbios_hle_set_boot_logger(void (*logger)(const char *));
 
 const char                     *bbios_hle_get_dvdroot_path(void);
 const char                     *bbios_hle_get_savedata_path(void);
 const char                     *bbios_hle_get_documents_path(void);
 int                             bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, size_t out_size);
+
+typedef struct bbios_gnm_compute_queue {
+    uint64_t ring_address;
+    uint64_t read_address;
+    uint32_t ring_words;
+} bbios_gnm_compute_queue_t;
+
+bool bbios_hle_get_compute_queue(uint32_t queue_id, bbios_gnm_compute_queue_t *out_queue);
+typedef void (*bbios_gnm_compute_notify_fn)(uint32_t queue_id, uint32_t next_word);
+void bbios_hle_set_compute_queue_notifier(bbios_gnm_compute_notify_fn notify);
 
 /* Lock-free atomic DualShock 4 / GameController / Touch Overlay bridge callable from Swift */
 void                            bbios_hle_set_pad_state(

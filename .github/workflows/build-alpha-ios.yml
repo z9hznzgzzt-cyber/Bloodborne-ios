@@ -1,0 +1,52 @@
+name: Build Bloodborne iOS Diagnostic Alpha
+
+on:
+  push:
+    branches: [alpha/ios-diagnostic]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  alpha-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify portable runtime
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -q
+      - name: Build unsigned app
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project BloodborneiOS.xcodeproj -scheme BloodborneiOS \
+            -configuration Release -sdk iphoneos -arch arm64 \
+            -derivedDataPath build-alpha CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+      - name: Verify and package IPA
+        run: |
+          set -euo pipefail
+          app=build-alpha/Build/Products/Release-iphoneos/BloodborneiOS.app
+          test -d "$app"
+          test "$(lipo -archs "$app/BloodborneiOS")" = arm64
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = dev.bbport.bloodborne.ios
+          test "$(plutil -extract UIFileSharingEnabled raw "$app/Info.plist")" = true
+          test "$(plutil -extract LSSupportsOpeningDocumentsInPlace raw "$app/Info.plist")" = true
+          if find "$app" \( -name eboot.bin -o -name dvdroot_ps4 -o -name param.sfo -o -name aot_shard_\* \) -print | grep -q .; then
+            echo "Unexpected game-derived files in the app bundle"
+            exit 1
+          fi
+          test ! -d generated/aot
+          mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qr Bloodborne-iOS-alpha-unsigned.ipa Payload
+          printf '%s\n' "$GITHUB_SHA" > build-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodborne-iOS-alpha
+          path: |
+            Bloodborne-iOS-alpha-unsigned.ipa
+            build-commit.txt
+          if-no-files-found: error
+

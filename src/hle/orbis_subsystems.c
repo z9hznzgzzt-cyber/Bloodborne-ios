@@ -1,4 +1,7 @@
 #include "orbis_hle_internal.h"
+#if defined(BBIOS_HAS_METAL_BACKEND)
+#include "bbios/bbios_gpu_metal.h"
+#endif
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -105,6 +108,9 @@ typedef struct bbios_audio_port {
 static bbios_audio_port_t g_audio_ports[BBIOS_MAX_AUDIO_PORTS];
 static bool               g_splash_hidden   = false;
 static bool               g_savedata_mounted = false;
+static atomic_flag        g_compute_queue_lock = ATOMIC_FLAG_INIT;
+static bbios_gnm_compute_queue_t g_compute_queues[64];
+static _Atomic(bbios_gnm_compute_notify_fn) g_compute_notify;
 
 void bbios_subsystems_reset(void) {
     atomic_store_explicit(&g_pad_buttons_atomic, 0U, memory_order_seq_cst);
@@ -114,6 +120,10 @@ void bbios_subsystems_reset(void) {
         memory_order_seq_cst
     );
     memset(g_audio_ports, 0, sizeof(g_audio_ports));
+    while (atomic_flag_test_and_set_explicit(&g_compute_queue_lock, memory_order_acquire)) {}
+    memset(g_compute_queues, 0, sizeof(g_compute_queues));
+    atomic_store(&g_compute_notify, NULL);
+    atomic_flag_clear_explicit(&g_compute_queue_lock, memory_order_release);
     g_splash_hidden    = false;
     g_savedata_mounted = false;
 }
@@ -524,7 +534,7 @@ static uint64_t hle_sceRtcConvertTick(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (in_tick_ptr == 0 || out_tick_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    if(in_tick_ptr == 0 || out_tick_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
     *(uint64_t *)(uintptr_t)out_tick_ptr = *(const uint64_t *)(uintptr_t)in_tick_ptr;
     return BBIOS_ORBIS_OK;
 }
@@ -559,6 +569,21 @@ uint64_t bbios_thunk_sceVideoOutOpen(
 ) {
     (void)user_id; (void)bus_type; (void)index; (void)param_ptr; (void)r8; (void)r9; (void)ctx;
     return 1ULL; /* Primary VideoOut handle */
+}
+
+static uint64_t hle_sceVideoOutSetBufferAttribute(
+    uint64_t attr_ptr, uint64_t pixel_format, uint64_t tiling_mode,
+    uint64_t aspect_ratio, uint64_t width, uint64_t height, bbios_x64_context_t *ctx
+) {
+    if (!attr_ptr || !ctx || !ctx->rsp) return BBIOS_ORBIS_ERROR_EINVAL;
+    uint64_t pitch;
+    memcpy(&pitch, (const void *)(uintptr_t)(ctx->rsp + 8), sizeof(pitch));
+    const uint32_t attribute[10] = {
+        (uint32_t)pixel_format, (uint32_t)tiling_mode, (uint32_t)aspect_ratio,
+        (uint32_t)width, (uint32_t)height, (uint32_t)pitch, 0, 0, 0, 0
+    };
+    memcpy((void *)(uintptr_t)attr_ptr, attribute, sizeof(attribute));
+    return (uint32_t)pitch;
 }
 
 uint64_t bbios_thunk_sceVideoOutRegisterBuffers(
@@ -610,11 +635,110 @@ static uint64_t hle_sceVideoOutGetFlipStatus(
     return BBIOS_ORBIS_OK;
 }
 
+bool bbios_hle_get_compute_queue(uint32_t queue_id, bbios_gnm_compute_queue_t *out_queue) {
+    if (!queue_id || queue_id > sizeof(g_compute_queues) / sizeof(g_compute_queues[0]) ||
+        !out_queue) return false;
+    while (atomic_flag_test_and_set_explicit(&g_compute_queue_lock, memory_order_acquire)) {}
+    const bool mapped = g_compute_queues[queue_id - 1U].ring_address != 0;
+    if (mapped) *out_queue = g_compute_queues[queue_id - 1U];
+    atomic_flag_clear_explicit(&g_compute_queue_lock, memory_order_release);
+    return mapped;
+}
+
+void bbios_hle_set_compute_queue_notifier(bbios_gnm_compute_notify_fn notify) {
+    atomic_store(&g_compute_notify, notify);
+}
+
+static uint64_t hle_sceGnmDingDong(
+    uint64_t queue, uint64_t next, uint64_t rdx, uint64_t rcx,
+    uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    const bbios_gnm_compute_notify_fn notify = atomic_load(&g_compute_notify);
+    bbios_gnm_compute_queue_t mapped;
+    if (notify && bbios_hle_get_compute_queue((uint32_t)queue, &mapped) &&
+        (uint32_t)next < mapped.ring_words) {
+        notify((uint32_t)queue, (uint32_t)next);
+    }
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_sceGnmMapComputeQueue(
+    uint64_t pipe, uint64_t queue, uint64_t ring_address,
+    uint64_t size, uint64_t read_address, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)r9; (void)ctx;
+    const uint32_t ring_words = (uint32_t)size;
+    if ((uint32_t)pipe >= 8) return 0x80d17000ULL;
+    if ((uint32_t)queue >= 8) return 0x80d17001ULL;
+    if (!ring_words || (ring_words & (ring_words - 1))) return 0x80d17002ULL;
+    if (!ring_address || (ring_address & 255U)) return 0x80d17003ULL;
+    if (!read_address || (read_address & 3U)) return 0x80d17004ULL;
+
+    while (atomic_flag_test_and_set_explicit(&g_compute_queue_lock, memory_order_acquire)) {}
+    uint64_t result = BBIOS_ORBIS_ERROR_EBUSY;
+    for (size_t index = 0; index < sizeof(g_compute_queues) / sizeof(g_compute_queues[0]); ++index) {
+        if (g_compute_queues[index].ring_address) continue;
+        *(uint32_t *)(uintptr_t)read_address = 0;
+        g_compute_queues[index] =
+            (bbios_gnm_compute_queue_t){ring_address, read_address, ring_words};
+        result = index + 1;
+        break;
+    }
+    atomic_flag_clear_explicit(&g_compute_queue_lock, memory_order_release);
+    return result;
+}
+
+static uint64_t hle_sceGnmUnmapComputeQueue(
+    uint64_t queue, uint64_t rsi, uint64_t rdx, uint64_t rcx,
+    uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    const uint32_t id = (uint32_t)queue;
+    if (!id || id > sizeof(g_compute_queues) / sizeof(g_compute_queues[0])) {
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
+    while (atomic_flag_test_and_set_explicit(&g_compute_queue_lock, memory_order_acquire)) {}
+    g_compute_queues[id - 1U] = (bbios_gnm_compute_queue_t){0};
+    atomic_flag_clear_explicit(&g_compute_queue_lock, memory_order_release);
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_sceGnmSetCsShader(
+    uint64_t command_buffer, uint64_t capacity, uint64_t registers,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
+    uint32_t *output = (uint32_t *)(uintptr_t)command_buffer;
+    const uint32_t *shader = (const uint32_t *)(uintptr_t)registers;
+    enum { packet_words = 25 };
+    if (!output || (uint32_t)capacity < packet_words || !shader ||
+        ((command_buffer | registers) & 3U) || shader[1] != 0) {
+        return (uint32_t)-1;
+    }
+    const uint32_t packets[packet_words] = {
+        0xc0027600U, 0x20cU, shader[0], shader[1],           /* COMPUTE_PGM_LO/HI */
+        0xc0027600U, 0x212U, shader[2], shader[3],           /* COMPUTE_PGM_RSRC1/2 */
+        0xc0037600U, 0x207U, shader[4], shader[5], shader[6], /* COMPUTE_NUM_THREAD_X/Y/Z */
+        0xc00a1000U,                                      /* Type 3 NOP with eleven payload DWORDs */
+    };
+    memcpy(output, packets, sizeof(packets));
+    return BBIOS_ORBIS_OK;
+}
+
 uint64_t bbios_thunk_sceGnmSubmitCommandBuffers(
     uint64_t count, uint64_t dcb_addrs, uint64_t dcb_sizes,
     uint64_t ccb_addrs, uint64_t ccb_sizes, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    (void)count; (void)dcb_addrs; (void)dcb_sizes; (void)ccb_addrs; (void)ccb_sizes; (void)r9; (void)ctx;
+    (void)r9; (void)ctx;
+    if ((uint32_t)count == 0) return BBIOS_ORBIS_OK;
+    if (!dcb_addrs || !dcb_sizes || (!ccb_addrs != !ccb_sizes)) return BBIOS_ORBIS_ERROR_EINVAL;
+#if defined(BBIOS_HAS_METAL_BACKEND)
+    const int rc = bbios_gpu_submit_gnm_command_buffers((uint32_t)count,
+        (const void *const *)(uintptr_t)dcb_addrs, (const uint32_t *)(uintptr_t)dcb_sizes,
+        (const void *const *)(uintptr_t)ccb_addrs, (const uint32_t *)(uintptr_t)ccb_sizes);
+    if (rc != 0) return BBIOS_ORBIS_ERROR_EINVAL;
+#endif
     return BBIOS_ORBIS_OK;
 }
 
@@ -622,8 +746,8 @@ uint64_t bbios_thunk_sceGnmSubmitAndFlipCommandBuffers(
     uint64_t count, uint64_t dcb_addrs, uint64_t dcb_sizes,
     uint64_t ccb_addrs, uint64_t ccb_sizes, uint64_t video_handle, bbios_x64_context_t *ctx
 ) {
-    (void)count; (void)dcb_addrs; (void)dcb_sizes; (void)ccb_addrs; (void)ccb_sizes; (void)video_handle; (void)ctx;
-    return BBIOS_ORBIS_OK;
+    return bbios_thunk_sceGnmSubmitCommandBuffers(count, dcb_addrs, dcb_sizes,
+                                                  ccb_addrs, ccb_sizes, video_handle, ctx);
 }
 
 uint64_t bbios_thunk_sceGnmAreSubmitsAllowed(
@@ -632,6 +756,15 @@ uint64_t bbios_thunk_sceGnmAreSubmitsAllowed(
 ) {
     (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     return 1ULL; /* Submits allowed */
+}
+
+static uint64_t hle_sceGnmValidateCommandBuffers(
+    uint64_t rdi, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    /* The validation interface is disabled on retail firmware. */
+    return 0x80D13FFFULL;
 }
 
 static uint64_t hle_sceAppContentInitialize(
@@ -711,15 +844,20 @@ void bbios_register_subsystem_nids(void) {
     bbios_hle_register_nid("libSceVideoOut", "uquVH4-Du78", "sceVideoOutClose", hle_sceVideoOut_ok);
     bbios_hle_register_nid("libSceVideoOut", "CBiu4mCE1DA", "sceVideoOutSetFlipRate", hle_sceVideoOut_ok);
     bbios_hle_register_nid("libSceVideoOut", "HXzjK9yI30k", "sceVideoOutAddFlipEvent", hle_sceVideoOut_ok);
-    bbios_hle_register_nid("libSceVideoOut", "i6-sR91Wt-4", "sceVideoOutSetBufferAttribute", hle_sceVideoOut_ok);
+    bbios_hle_register_nid("libSceVideoOut", "i6-sR91Wt-4", "sceVideoOutSetBufferAttribute", hle_sceVideoOutSetBufferAttribute);
     bbios_hle_register_nid("libSceVideoOut", "w3BY+tAEiQY", "sceVideoOutRegisterBuffers", bbios_thunk_sceVideoOutRegisterBuffers);
     bbios_hle_register_nid("libSceVideoOut", "SbU3dwp80lQ", "sceVideoOutGetFlipStatus", hle_sceVideoOutGetFlipStatus);
     bbios_hle_register_nid("libSceVideoOut", "6kPnj51T62Y", "sceVideoOutGetResolutionStatus", hle_sceVideoOutGetResolutionStatus);
     bbios_hle_register_nid("libSceVideoOut", "U46NwOiJpys", "sceVideoOutSubmitFlip", bbios_thunk_sceVideoOutSubmitFlip);
 
+    bbios_hle_register_nid("libSceGnmDriver", "29oKvKXzEZo", "sceGnmMapComputeQueue", hle_sceGnmMapComputeQueue);
+    bbios_hle_register_nid("libSceGnmDriver", "bX5IbRvECXk", "sceGnmDingDong", hle_sceGnmDingDong);
+    bbios_hle_register_nid("libSceGnmDriver", "ArSg-TGinhk", "sceGnmUnmapComputeQueue", hle_sceGnmUnmapComputeQueue);
+    bbios_hle_register_nid("libSceGnmDriver", "KXltnCwEJHQ", "sceGnmSetCsShader", hle_sceGnmSetCsShader);
     bbios_hle_register_nid("libSceGnmDriver", "zwY0YV91TTI", "sceGnmSubmitCommandBuffers", bbios_thunk_sceGnmSubmitCommandBuffers);
     bbios_hle_register_nid("libSceGnmDriver", "xbxNatawohc", "sceGnmSubmitAndFlipCommandBuffers", bbios_thunk_sceGnmSubmitAndFlipCommandBuffers);
     bbios_hle_register_nid("libSceGnmDriver", "b08AgtPlHPg", "sceGnmAreSubmitsAllowed", bbios_thunk_sceGnmAreSubmitsAllowed);
+    bbios_hle_register_nid("libSceGnmDriver", "iCO804ZgzdA", "sceGnmValidateCommandBuffers", hle_sceGnmValidateCommandBuffers);
 
     /* libSceAppContentUtil / libSceAppContent (SKU & Old Hunters DLC flags) */
     bbios_hle_register_nid("libSceAppContentUtil", "R9lA82OraNs", "sceAppContentInitialize", hle_sceAppContentInitialize);

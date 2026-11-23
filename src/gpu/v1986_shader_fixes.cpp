@@ -815,52 +815,6 @@ bool tile_linear_to_gnm_morton(const void *linear_src,
     return true;
 }
 
-uint32_t scan_gnm_pm4_packets(const uint32_t *dcb_words,
-                              size_t          word_count,
-                              uint32_t       *out_hazard_barriers) noexcept {
-    uint32_t packets  = 0u;
-    uint32_t barriers = 0u;
-    if (!dcb_words || word_count == 0u) {
-        if (out_hazard_barriers) {
-            *out_hazard_barriers = 0u;
-        }
-        return 0u;
-    }
-
-    size_t idx = 0u;
-    while (idx < word_count) {
-        const uint32_t hdr  = dcb_words[idx];
-        const uint32_t type = (hdr >> 30u) & 0x3u;
-        if (type == 3u) {
-            /* PM4 Type-3 packet: [31:30]=3, [29:16]=count-1, [15:8]=IT_OPCODE */
-            const uint32_t body_minus_one = (hdr >> 16u) & 0x3FFFu;
-            const uint32_t it_opcode      = (hdr >> 8u) & 0xFFu;
-            const size_t   advance        = static_cast<size_t>(body_minus_one) + 2u;
-
-            /* IT_SURFACE_SYNC (0x43), IT_EVENT_WRITE (0x46), IT_EVENT_WRITE_EOP (0x47), IT_ACQUIRE_MEM (0x58) */
-            if (it_opcode == 0x43u || it_opcode == 0x46u || it_opcode == 0x47u || it_opcode == 0x58u) {
-                ++barriers;
-            }
-            ++packets;
-            if (idx + advance > word_count) {
-                break;
-            }
-            idx += advance;
-        } else if (type == 2u) {
-            /* PM4 Type-2 filler NOP */
-            ++packets;
-            ++idx;
-        } else {
-            break;
-        }
-    }
-
-    if (out_hazard_barriers) {
-        *out_hazard_barriers = barriers;
-    }
-    return packets;
-}
-
 } // namespace bbios::gpu
 
 extern "C" float bbios_gpu_clamp_nan_zero_f32(float value) {
