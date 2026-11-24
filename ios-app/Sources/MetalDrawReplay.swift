@@ -12,10 +12,30 @@ private enum MetalDrawReplay {
         var errorDescription: String? { message }
     }
 
+    private final class PresentationReceipt {
+        private let lock = NSLock()
+        private let signal = DispatchSemaphore(value: 0)
+        private var time: CFTimeInterval?
+
+        func receive(_ presentedTime: CFTimeInterval) {
+            lock.lock()
+            time = presentedTime
+            lock.unlock()
+            signal.signal()
+        }
+
+        func wait() -> CFTimeInterval? {
+            guard signal.wait(timeout: .now() + 8) == .success else { return nil }
+            lock.lock()
+            defer { lock.unlock() }
+            return time
+        }
+    }
+
     static func run(layer: CAMetalLayer, documents: URL) -> String {
         let logURL = documents.appendingPathComponent("DiagnosticoMetal.log")
         do {
-            try Data("Build 1989 | replay isolado do Windows\n".utf8).write(to: logURL, options: .atomic)
+            try Data("Build 1990 | replay isolado do Windows\n".utf8).write(to: logURL, options: .atomic)
             let log = try FileHandle(forWritingTo: logURL)
             defer { try? log.close() }
             try log.seekToEnd()
@@ -155,29 +175,68 @@ private enum MetalDrawReplay {
             throw Failure(message: "A leitura do Metal divergiu da referência do Windows.")
         }
 
-        guard let drawable = layer.nextDrawable(),
-              drawable.texture.width == width, drawable.texture.height == height,
-              let present = queue.makeCommandBuffer(), let blit = present.makeBlitCommandEncoder() else {
-            throw Failure(message: "Desenho validado, mas o drawable não está disponível.")
+        let receipt = try autoreleasepool {
+            try schedulePresentation(of: target, on: layer, queue: queue)
         }
-        blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: origin, sourceSize: size,
-                  to: drawable.texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: origin)
-        blit.endEncoding()
-        let didPresent = DispatchSemaphore(value: 0)
-        drawable.addPresentedHandler { presented in
-            if presented.presentedTime > 0 { didPresent.signal() }
+        record("Metal | drawable enviado na transacao | marcador=contorno verde")
+        guard let time = receipt.wait() else {
+            throw Failure(message: "Desenho validado. Callback ausente em 8 segundos. Informe se viu o contorno verde.")
         }
-        present.present(drawable)
-        present.commit()
-        present.waitUntilCompleted()
-        guard present.status == .completed else {
-            throw present.error ?? Failure(message: "Falha no comando de apresentação.")
-        }
-        record("Metal | apresentacao enviada")
-        guard didPresent.wait(timeout: .now() + 5) == .success else {
-            throw Failure(message: "Desenho validado. O sistema não confirmou a apresentação.")
+        record("Metal | callback recebido | presentedTime=\(time)")
+        guard time > 0 else {
+            throw Failure(message: "Desenho validado. O callback veio sem horário de apresentação.")
         }
         record("Metal | quadro apresentado | 1920x1080")
+    }
+
+    private static func schedulePresentation(of target: MTLTexture, on layer: CAMetalLayer,
+                                             queue: MTLCommandQueue) throws -> PresentationReceipt {
+        guard let drawable = layer.nextDrawable(),
+              drawable.texture.width == width, drawable.texture.height == height,
+              let commands = queue.makeCommandBuffer() else {
+            throw Failure(message: "Desenho validado, mas o drawable não está disponível.")
+        }
+
+        // Mark only the presentation drawable. The offscreen game pixels were already verified.
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 1.0, blue: 0.2, alpha: 1)
+        guard let marker = commands.makeRenderCommandEncoder(descriptor: pass) else {
+            throw Failure(message: "Falha ao marcar o drawable.")
+        }
+        marker.endEncoding()
+        guard let blit = commands.makeBlitCommandEncoder() else {
+            throw Failure(message: "Falha ao copiar o desenho para o drawable.")
+        }
+        let border = 48
+        let inset = MTLOrigin(x: border, y: border, z: 0)
+        let extent = MTLSize(width: width - 2 * border, height: height - 2 * border, depth: 1)
+        blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: inset, sourceSize: extent,
+                  to: drawable.texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: inset)
+        blit.endEncoding()
+
+        let receipt = PresentationReceipt()
+        drawable.addPresentedHandler { presented in
+            receipt.receive(presented.presentedTime)
+        }
+        commands.commit()
+        commands.waitUntilScheduled()
+        if commands.status == .error {
+            throw commands.error ?? Failure(message: "Falha ao agendar o drawable.")
+        }
+        DispatchQueue.main.sync {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            drawable.present()
+            CATransaction.commit()
+        }
+        commands.waitUntilCompleted()
+        guard commands.status == .completed else {
+            throw commands.error ?? Failure(message: "Falha no comando de apresentação.")
+        }
+        return receipt
     }
 }
 
@@ -187,6 +246,11 @@ private struct MetalDrawReplaySurface: UIViewRepresentable {
     final class Surface: UIView {
         override class var layerClass: AnyClass { CAMetalLayer.self }
         var begin: ((CAMetalLayer) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            setNeedsLayout()
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -202,6 +266,7 @@ private struct MetalDrawReplaySurface: UIViewRepresentable {
             layer.device = MTLCreateSystemDefaultDevice()
             layer.pixelFormat = .bgra8Unorm
             layer.framebufferOnly = false
+            layer.presentsWithTransaction = true
             layer.isOpaque = true
             layer.drawableSize = CGSize(width: MetalDrawReplay.width, height: MetalDrawReplay.height)
             let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
