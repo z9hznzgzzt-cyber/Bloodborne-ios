@@ -93,6 +93,15 @@ typedef struct bbios_fd_entry {
 static bbios_dmem_range_t g_dmem_ranges[BBIOS_MAX_DMEM_RANGES];
 static bbios_fd_entry_t   g_fds[BBIOS_MAX_ORBIS_FDS];
 
+typedef struct bbios_guest_mapping {
+    uint64_t begin;
+    uint64_t end;
+    uint32_t protection;
+    struct bbios_guest_mapping *next;
+} bbios_guest_mapping_t;
+
+static bbios_guest_mapping_t *g_guest_mappings;
+
 #if defined(_WIN32)
 static INIT_ONCE        g_kern_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_kern_lock;
@@ -144,6 +153,11 @@ static uint64_t align_up_u64(uint64_t val, uint64_t align) {
 void bbios_libkernel_reset(void) {
     kern_lock();
     memset(g_dmem_ranges, 0, sizeof(g_dmem_ranges));
+    while (g_guest_mappings) {
+        bbios_guest_mapping_t *mapping = g_guest_mappings;
+        g_guest_mappings = mapping->next;
+        free(mapping);
+    }
     for (int i = 0; i < BBIOS_MAX_ORBIS_FDS; ++i) {
         if (g_fds[i].in_use) {
             if (g_fds[i].host_fd >= 0) {
@@ -301,6 +315,16 @@ static int orbis_to_bbios_prot_wx_safe(uint64_t orbis_prot) {
     return prot;
 }
 
+/* Keep the guest flags, including the GPU bits stripped from host permissions. */
+static void register_guest_mapping(bbios_guest_mapping_t *mapping, void *address,
+                                   uint64_t length, uint32_t protection) {
+    mapping->begin = (uintptr_t)address;
+    mapping->end = mapping->begin + length;
+    mapping->protection = protection;
+    mapping->next = g_guest_mappings;
+    g_guest_mappings = mapping;
+}
+
 uint64_t bbios_thunk_sceKernelMapDirectMemory(
     uint64_t inout_addr_ptr,
     uint64_t len,
@@ -311,19 +335,27 @@ uint64_t bbios_thunk_sceKernelMapDirectMemory(
     bbios_x64_context_t *ctx
 ) {
     (void)flags; (void)alignment; (void)ctx;
-    if (inout_addr_ptr == 0 || len == 0) {
+    if (inout_addr_ptr == 0 || len == 0 || len > UINT64_MAX - (BBIOS_ORBIS_PAGE_SIZE - 1) ||
+        direct_mem_start > UINT64_MAX - (BBIOS_ORBIS_PAGE_SIZE - 1) - len) {
         return BBIOS_ORBIS_ERROR_EINVAL;
     }
 
     /* Ensure memory pool is initialized */
     (void)bbios_thunk_sceKernelGetDirectMemorySize(0, 0, 0, 0, 0, 0, NULL);
 
+    bbios_guest_mapping_t *mapping = malloc(sizeof(*mapping));
+    if (!mapping) return BBIOS_ORBIS_ERROR_ENOMEM;
     int host_prot = orbis_to_bbios_prot_wx_safe(prot);
+    kern_lock();
     void *mapped = bbios_map_direct_memory(direct_mem_start, (size_t)len, host_prot);
     if (!mapped) {
+        kern_unlock();
+        free(mapping);
         return BBIOS_ORBIS_ERROR_ENOMEM;
     }
 
+    register_guest_mapping(mapping, mapped, len, (uint32_t)prot);
+    kern_unlock();
     *(uint64_t *)(uintptr_t)inout_addr_ptr = (uint64_t)(uintptr_t)mapped;
     return BBIOS_ORBIS_OK;
 }
@@ -338,22 +370,47 @@ uint64_t bbios_thunk_sceKernelMapFlexibleMemory(
     bbios_x64_context_t *ctx
 ) {
     (void)flags; (void)r8; (void)r9; (void)ctx;
-    if (inout_addr_ptr == 0 || len == 0) {
+    if (inout_addr_ptr == 0 || len == 0 || len > UINT64_MAX - (BBIOS_ORBIS_PAGE_SIZE - 1)) {
         return BBIOS_ORBIS_ERROR_EINVAL;
     }
 
     void *hint = (void *)(uintptr_t)(*(uint64_t *)(uintptr_t)inout_addr_ptr);
+    bbios_guest_mapping_t *mapping = malloc(sizeof(*mapping));
+    if (!mapping) return BBIOS_ORBIS_ERROR_ENOMEM;
     int host_prot = orbis_to_bbios_prot_wx_safe(prot);
+    kern_lock();
     void *mapped = bbios_map_flexible_memory(hint, (size_t)len, host_prot);
     if (!mapped && hint != NULL) {
         mapped = bbios_map_flexible_memory(NULL, (size_t)len, host_prot);
     }
     if (!mapped) {
+        kern_unlock();
+        free(mapping);
         return BBIOS_ORBIS_ERROR_ENOMEM;
     }
 
+    register_guest_mapping(mapping, mapped, len, (uint32_t)prot);
+    kern_unlock();
     *(uint64_t *)(uintptr_t)inout_addr_ptr = (uint64_t)(uintptr_t)mapped;
     return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_sceKernelQueryMemoryProtection(
+    uint64_t address, uint64_t start_out, uint64_t end_out,
+    uint64_t protection_out, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)r8; (void)r9; (void)ctx;
+    kern_lock();
+    for (const bbios_guest_mapping_t *mapping = g_guest_mappings; mapping; mapping = mapping->next) {
+        if (address < mapping->begin || address >= mapping->end) continue;
+        if (start_out) *(uint64_t *)(uintptr_t)start_out = mapping->begin;
+        if (end_out) *(uint64_t *)(uintptr_t)end_out = mapping->end;
+        if (protection_out) *(uint32_t *)(uintptr_t)protection_out = mapping->protection;
+        kern_unlock();
+        return BBIOS_ORBIS_OK;
+    }
+    kern_unlock();
+    return BBIOS_ORBIS_ERROR_EINVAL;
 }
 
 uint64_t bbios_thunk_sceKernelMunmap(
@@ -361,19 +418,77 @@ uint64_t bbios_thunk_sceKernelMunmap(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (addr == 0 || len == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    if (addr == 0 || len == 0 || len > UINT64_MAX - (BBIOS_ORBIS_PAGE_SIZE - 1) ||
+        addr > UINT64_MAX - align_up_u64(len, BBIOS_ORBIS_PAGE_SIZE)) {
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
+    kern_lock();
     /* Direct memory sub-ranges stay reserved inside g_mem.direct_base; only unmap flexible regions */
-    uint8_t *dbase = (uint8_t *)bbios_memory_get_direct_base();
+    uint64_t dbase = (uintptr_t)bbios_memory_get_direct_base();
     bbios_memory_stats_t st;
     bbios_memory_get_stats(&st);
-    if (dbase != NULL &&
-        (uint8_t *)(uintptr_t)addr >= dbase &&
-        (uint8_t *)(uintptr_t)addr < (dbase + st.direct_reserved_bytes)) {
-        return BBIOS_ORBIS_OK;
+    const bool direct = dbase != 0 && addr >= dbase && addr - dbase < st.direct_reserved_bytes;
+    uint64_t end = addr + align_up_u64(len, BBIOS_ORBIS_PAGE_SIZE);
+#if defined(_WIN32)
+    if (!direct) {
+        /* MEM_RELEASE frees the entire allocation at its base. */
+        for (const bbios_guest_mapping_t *mapping = g_guest_mappings; mapping; mapping = mapping->next) {
+            if (mapping->begin != addr) continue;
+            end = mapping->end;
+            break;
+        }
     }
-    return (bbios_unmap_memory((void *)(uintptr_t)addr, (size_t)len) == 0)
-        ? BBIOS_ORBIS_OK
-        : BBIOS_ORBIS_ERROR_EINVAL;
+#endif
+
+    /* Allocate any split records before changing the host mapping. */
+    bbios_guest_mapping_t *splits = NULL;
+    uint64_t result = BBIOS_ORBIS_OK;
+    for (const bbios_guest_mapping_t *mapping = g_guest_mappings; mapping; mapping = mapping->next) {
+        if (mapping->begin >= addr || mapping->end <= end) continue;
+        bbios_guest_mapping_t *split = malloc(sizeof(*split));
+        if (!split) {
+            result = BBIOS_ORBIS_ERROR_ENOMEM;
+            break;
+        }
+        split->next = splits;
+        splits = split;
+    }
+    if (result == BBIOS_ORBIS_OK && !direct && bbios_unmap_memory((void *)(uintptr_t)addr, (size_t)len) != 0) {
+        result = BBIOS_ORBIS_ERROR_EINVAL;
+    }
+    if (result == BBIOS_ORBIS_OK) {
+        bbios_guest_mapping_t **link = &g_guest_mappings;
+        while (*link) {
+            bbios_guest_mapping_t *mapping = *link;
+            if (mapping->end <= addr || mapping->begin >= end) {
+                link = &mapping->next;
+            } else if (mapping->begin < addr && mapping->end > end) {
+                bbios_guest_mapping_t *right = splits;
+                splits = right->next;
+                *right = *mapping;
+                right->begin = end;
+                mapping->end = addr;
+                mapping->next = right;
+                link = &right->next;
+            } else if (mapping->begin < addr) {
+                mapping->end = addr;
+                link = &mapping->next;
+            } else if (mapping->end > end) {
+                mapping->begin = end;
+                link = &mapping->next;
+            } else {
+                *link = mapping->next;
+                free(mapping);
+            }
+        }
+    }
+    while (splits) {
+        bbios_guest_mapping_t *split = splits;
+        splits = split->next;
+        free(split);
+    }
+    kern_unlock();
+    return result;
 }
 
 /* =========================================================================
@@ -987,6 +1102,7 @@ void bbios_register_libkernel_nids(void) {
     bbios_hle_register_nid("libkernel", "IWIBBdTHit4", "sceKernelMapFlexibleMemory", bbios_thunk_sceKernelMapFlexibleMemory);
     bbios_hle_register_nid("libkernel", "cQke9UuBQOk", "sceKernelMunmap", bbios_thunk_sceKernelMunmap);
     bbios_hle_register_nid("libkernel", "rVjRvHJ0X6c", "sceKernelVirtualQuery", hle_sceKernelVirtualQuery);
+    bbios_hle_register_nid("libkernel", "WFcfL2lzido", "sceKernelQueryMemoryProtection", hle_sceKernelQueryMemoryProtection);
 
     /* SDK / App / Neo Mode Queries & TLS / Errno */
     bbios_hle_register_nid("libkernel", "WB66evu8bsU", "sceKernelGetCompiledSdkVersion", hle_sceKernelGetCompiledSdkVersion);

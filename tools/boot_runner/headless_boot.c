@@ -547,28 +547,6 @@ void bbios_test_boot_hle(uint64_t slot, const char *name, bool returning, uint64
 }
 
 #if defined(BBIOS_TEST_THREADS)
-static uint64_t headless_query_memory_protection(
-    uint64_t address, uint64_t start_out, uint64_t end_out,
-    uint64_t prot_out, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
-) {
-    (void)r8; (void)r9; (void)ctx;
-    uint64_t result = BBIOS_ORBIS_ERROR_EINVAL;
-    while (atomic_flag_test_and_set_explicit(&g_mapping_lock, memory_order_acquire)) {}
-    for (size_t i = g_guest_mapping_count; i > 0; --i) {
-        uint64_t start = g_guest_mappings[i - 1].begin;
-        uint64_t size = g_guest_mappings[i - 1].size;
-        if (address >= start && address - start < size) {
-            if (start_out) *(uint64_t *)(uintptr_t)start_out = start;
-            if (end_out) *(uint64_t *)(uintptr_t)end_out = start + size;
-            if (prot_out) *(uint32_t *)(uintptr_t)prot_out = g_guest_mappings[i - 1].prot;
-            result = BBIOS_ORBIS_OK;
-            break;
-        }
-    }
-    atomic_flag_clear_explicit(&g_mapping_lock, memory_order_release);
-    return result;
-}
-
 static void report_worker_failure(const bbios_x64_context_t *ctx) {
     char buf[300];
     snprintf(buf, sizeof(buf), "Worker fault registers | RDI=0x%llx RSI=0x%llx RAX=0x%llx RCX=0x%llx RDX=0x%llx",
@@ -799,8 +777,6 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     bbios_hle_set_compute_queue_notifier(trace_first_compute_submit);
 #endif
-    bbios_hle_register_nid("libkernel", "WFcfL2lzido",
-                           "sceKernelQueryMemoryProtection", headless_query_memory_protection);
 #endif
 
     bbios_x64_context_t ctx;

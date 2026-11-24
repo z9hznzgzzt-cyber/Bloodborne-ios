@@ -392,10 +392,7 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
     }
     atomic_flag_clear_explicit(&g_entry_trace_lock, memory_order_release);
     if (first_call && g_boot_log && g_symbols[idx].debug_name &&
-        strcmp(g_symbols[idx].debug_name, "auto_stub:libkernel:WFcfL2lzido") == 0) {
-        g_boot_log("HLE pendente | sceKernelQueryMemoryProtection");
-    } else if (first_call && g_boot_log && g_symbols[idx].debug_name &&
-               strcmp(g_symbols[idx].debug_name, "sceGnmDingDong") == 0) {
+        strcmp(g_symbols[idx].debug_name, "sceGnmDingDong") == 0) {
         g_boot_log("GNM | notificacao de fila de computacao");
     }
 
@@ -415,6 +412,13 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
         ctx->r9,
         ctx
     );
+    if (first_call && g_boot_log && g_symbols[idx].debug_name &&
+        strcmp(g_symbols[idx].debug_name, "sceKernelQueryMemoryProtection") == 0) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceKernelQueryMemoryProtection | status=0x%08x",
+                 (uint32_t)ctx->rax);
+        g_boot_log(line);
+    }
 #if defined(BBIOS_TRACE_BOOT)
     bbios_test_boot_hle(idx, g_symbols[idx].debug_name, true, ctx->rax);
 #endif

@@ -72,9 +72,12 @@ static void run_guest_context(bbios_x64_context_t *context) {
         if (result != BBIOS_STEP_OK) {
             atomic_store(&g_guest_failed, true);
             atomic_store(&g_stop_guest, true);
-            char line[160];
-            snprintf(line, sizeof(line), "Zero-JIT guest stopped | status=%d | RIP=0x%llx | trap=%u",
-                     result, (unsigned long long)context->rip, context->trap_reason);
+            char line[200];
+            const uint64_t base = (uintptr_t)context->guest_image_base;
+            snprintf(line, sizeof(line),
+                     "Zero-JIT guest stopped | status=%d | RIP=0x%llx | guest base=0x%llx | trap=%u",
+                     result, (unsigned long long)context->rip, (unsigned long long)base,
+                     context->trap_reason);
             puts(line);
             bbios_guest_boot_log(line);
             break;

@@ -782,6 +782,39 @@ int main(int argc, char **argv) {
         strlen(short_asset_path) < sizeof(executable_suffix) - 1 ||
         strcmp(short_asset_path + strlen(short_asset_path) - (sizeof(executable_suffix) - 1), executable_suffix)) return 64;
 
+    uint64_t mapping = 0, start = 0, end = 0;
+    uint32_t protection = 0;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = (uint64_t)(uintptr_t)&mapping;
+    ctx.rsi = BBIOS_ORBIS_PAGE_SIZE;
+    ctx.rdx = 0x33;
+    ctx.rcx = 0;
+    ctx.rip = bbios_hle_lookup_nid("libkernel", "IWIBBdTHit4");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax || !mapping) return 80;
+
+    const uint64_t query = bbios_hle_lookup_nid("libkernel", "WFcfL2lzido");
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rip = query;
+    ctx.rdi = mapping + 16;
+    ctx.rsi = (uint64_t)(uintptr_t)&start;
+    ctx.rdx = (uint64_t)(uintptr_t)&end;
+    ctx.rcx = (uint64_t)(uintptr_t)&protection;
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax || start != mapping ||
+        end != mapping + BBIOS_ORBIS_PAGE_SIZE || protection != 0x33) return 81;
+
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rip = bbios_hle_lookup_nid("libkernel", "cQke9UuBQOk");
+    ctx.rdi = mapping;
+    ctx.rsi = BBIOS_ORBIS_PAGE_SIZE;
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax) return 82;
+
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rip = query;
+    ctx.rsi = 0;
+    ctx.rdx = 0;
+    ctx.rcx = 0;
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != BBIOS_ORBIS_ERROR_EINVAL) return 83;
+
     /* Dispatch sceVideoOutOpen via GOT & verify milestone flag + call trace */
     if (bbios_hle_reached_video_or_gnm()) return 23;
     fake_stack[4] = 0x12345678ULL;
@@ -995,6 +1028,7 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
             "sceKernelAllocateDirectMemory",
             "sceKernelMapDirectMemory",
             "sceKernelMapFlexibleMemory",
+            "sceKernelQueryMemoryProtection",
             "sceKernelGetDirectMemorySize",
             "sceKernelGetProcessTime",
             "sceKernelClockGettime",
