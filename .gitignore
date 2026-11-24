@@ -12,6 +12,7 @@ DerivedData/
 # Upstream checkout & copyrighted game dumps (never commit!)
 external/
 games/
+DiagnosticoMetal/
 dvdroot_ps4/
 saves/
 *.pkg

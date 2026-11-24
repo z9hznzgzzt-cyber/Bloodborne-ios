@@ -33,7 +33,7 @@ jobs:
           test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = dev.bbport.bloodborne.ios
           test "$(plutil -extract UIFileSharingEnabled raw "$app/Info.plist")" = true
           test "$(plutil -extract LSSupportsOpeningDocumentsInPlace raw "$app/Info.plist")" = true
-          if find "$app" \( -name eboot.bin -o -name games -o -name dvdroot_ps4 -o -name param.sfo -o -name aot_shard_\* \) -print | grep -q .; then
+          if find "$app" \( -name eboot.bin -o -name games -o -name dvdroot_ps4 -o -name param.sfo -o -name aot_shard_\* -o -name DiagnosticoMetal -o -name scene.bgra -o -name lookup.f32 -o -name shader-push.bin -o -name vertex.metal -o -name pixel.metal \) -print | grep -q .; then
             echo "Unexpected game-derived files in the app bundle"
             exit 1
           fi

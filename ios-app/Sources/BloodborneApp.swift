@@ -226,6 +226,7 @@ struct BloodborneApp: App {
     @State private var selectedPreset: HunterGraphicsPreset = .airLow30
     @State private var enableMetalFX = false
     @State private var showTelemetryPill = false
+    @State private var showMetalReplay = false
     @StateObject private var inputManager = HunterInputManager()
     @StateObject private var telemetryMonitor = RuntimeTelemetryMonitor()
 
@@ -258,6 +259,9 @@ struct BloodborneApp: App {
                 }
             } else {
                 launcherView
+                    .fullScreenCover(isPresented: $showMetalReplay) {
+                        MetalDrawReplayView()
+                    }
             }
         }
     }
@@ -298,6 +302,13 @@ struct BloodborneApp: App {
     private var launcherView: some View {
         NavigationStack {
             List {
+                Section("Validação Metal") {
+                    Button("Testar desenho no Metal") {
+                        showMetalReplay = true
+                    }
+                    Text("Reproduz a captura do Windows. Copie a pasta DiagnosticoMetal para os documentos do app.")
+                        .font(.caption)
+                }
                 Section("Execução Nativa ARM64 (Zero-JIT)") {
                     ZeroJITBadgeView()
                 }
