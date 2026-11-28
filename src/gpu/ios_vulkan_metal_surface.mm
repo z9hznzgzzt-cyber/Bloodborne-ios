@@ -306,58 +306,80 @@ bool ensure_gfx_textures_locked(uint32_t width, uint32_t height, uint32_t lut_wi
 
 void present_target_on_metal_layer(id<MTLTexture> targetTex, uint32_t width, uint32_t height) {
     CAMetalLayer *layer = nil;
+    id<MTLCommandQueue> presentQ = nil;
     {
         std::lock_guard<std::mutex> lock(g_gpu_mutex);
         layer = g_gpu.metalLayer;
+        presentQ = g_gpu.presentQueue;
     }
-    if (!layer || !g_gfx_present_pipeline || !targetTex) return;
+    if (!layer || !g_gfx_present_pipeline || !targetTex) {
+        if (g_gfx_completed_draws == 1U) {
+            char msg[140];
+            snprintf(msg, sizeof(msg), "Metal GFX | layer=%d pipe=%d tex=%d",
+                     layer ? 1 : 0, g_gfx_present_pipeline ? 1 : 0, targetTex ? 1 : 0);
+            bbios_guest_boot_log(msg);
+        }
+        return;
+    }
 
     @autoreleasepool {
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable) return;
-        id<MTLCommandBuffer> cmd = [g_gfx_queue commandBuffer];
-        if (!cmd) return;
-
-        if (drawable.texture.width == width && drawable.texture.height == height) {
-            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-            if (blit) {
-                [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(width, height, 1)
-                            toTexture:drawable.texture destinationSlice:0 destinationLevel:0
-                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding];
+        @try {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            if (!drawable) {
+                if (g_gfx_completed_draws == 1U) bbios_guest_boot_log("Metal GFX | nextDrawable retornou nil");
+                return;
             }
-        } else {
-            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            rp.colorAttachments[0].texture = drawable.texture;
-            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
-            if (enc) {
-                [enc setRenderPipelineState:g_gfx_present_pipeline];
-                [enc setFragmentTexture:targetTex atIndex:0];
-                [enc setFragmentSamplerState:g_gfx_sampler atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-                [enc endEncoding];
-            }
-        }
+            id<MTLCommandQueue> q = presentQ ? presentQ : g_gfx_queue;
+            id<MTLCommandBuffer> cmd = [q commandBuffer];
+            if (!cmd) return;
 
-        if (!g_gfx_presented_logged) {
-            [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-                if (!g_gfx_presented_logged) {
-                    g_gfx_presented_logged = true;
-                    char line[160];
-                    snprintf(line, sizeof(line), "Metal GFX | quadro apresentado | presentedTime=%.3f",
-                             presented.presentedTime);
-                    bbios_guest_boot_log(line);
+            if (drawable.texture.width == width && drawable.texture.height == height) {
+                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                if (blit) {
+                    [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(width, height, 1)
+                                toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [blit endEncoding];
                 }
-            }];
+            } else {
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = drawable.texture;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+                if (enc) {
+                    [enc setRenderPipelineState:g_gfx_present_pipeline];
+                    [enc setFragmentTexture:targetTex atIndex:0];
+                    [enc setFragmentSamplerState:g_gfx_sampler atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    [enc endEncoding];
+                }
+            }
+
+            if (!g_gfx_presented_logged) {
+                [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                    if (!g_gfx_presented_logged) {
+                        g_gfx_presented_logged = true;
+                        char line[160];
+                        snprintf(line, sizeof(line), "Metal GFX | quadro apresentado | presentedTime=%.3f",
+                                 presented.presentedTime);
+                        bbios_guest_boot_log(line);
+                    }
+                }];
+            }
+            [cmd presentDrawable:drawable];
+            [cmd commit];
+            [cmd waitUntilScheduled];
+        } @catch (NSException *ex) {
+            char err_msg[240];
+            snprintf(err_msg, sizeof(err_msg), "Metal GFX | excecao na apresentacao: %s | %s",
+                     ex.name ? ex.name.UTF8String : "?",
+                     ex.reason ? ex.reason.UTF8String : "?");
+            bbios_guest_boot_log(err_msg);
         }
-        [cmd presentDrawable:drawable];
-        [cmd commit];
-        [cmd waitUntilCompleted];
     }
 }
 
