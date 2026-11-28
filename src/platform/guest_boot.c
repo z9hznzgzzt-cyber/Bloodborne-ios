@@ -7,22 +7,83 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+#define BBIOS_LOG_MAX_BYTES (8U * 1024U * 1024U)
 
 static atomic_bool g_session_started;
 static atomic_bool g_stop_guest;
 static atomic_bool g_guest_failed;
 static atomic_bool g_log_ready;
 static atomic_flag g_log_lock = ATOMIC_FLAG_INIT;
+static atomic_uint g_next_log_thread_id;
+static _Thread_local unsigned t_log_thread_id;
 static char g_log_path[1200];
+static FILE *g_log_file;
+static uint64_t g_log_start_ns;
+static size_t g_log_bytes_written;
+static bool g_log_limit_logged;
+
+static uint64_t log_monotonic_ns(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return freq.QuadPart > 0 ? (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart) : 0ULL;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void close_boot_log_locked(void) {
+    while (atomic_flag_test_and_set(&g_log_lock)) {}
+    if (g_log_file) {
+        fflush(g_log_file);
+        fclose(g_log_file);
+        g_log_file = NULL;
+    }
+    atomic_flag_clear(&g_log_lock);
+}
 
 void bbios_guest_boot_log(const char *message) {
     if (!message || !atomic_load(&g_log_ready)) return;
+    if (t_log_thread_id == 0U) {
+        t_log_thread_id = atomic_fetch_add(&g_next_log_thread_id, 1U) + 1U;
+    }
+    const unsigned tid = t_log_thread_id - 1U;
+    const uint64_t now_ns = log_monotonic_ns();
+    const double elapsed_s = now_ns >= g_log_start_ns ? (double)(now_ns - g_log_start_ns) / 1e9 : 0.0;
+    char prefix[48];
+    const int plen = snprintf(prefix, sizeof(prefix), "[+%7.3fs][T%u] ", elapsed_s, tid);
+    const size_t mlen = strlen(message);
+
     while (atomic_flag_test_and_set(&g_log_lock)) {}
-    FILE *log = fopen(g_log_path, "ab");
-    if (log) {
-        fwrite(message, 1, strlen(message), log);
-        fwrite("\n", 1, 1, log);
-        fclose(log);
+    if (!g_log_file && g_log_path[0]) {
+        g_log_file = fopen(g_log_path, "ab");
+    }
+    if (g_log_file) {
+        if (g_log_bytes_written < BBIOS_LOG_MAX_BYTES) {
+            if (plen > 0) {
+                fwrite(prefix, 1, (size_t)plen, g_log_file);
+                g_log_bytes_written += (size_t)plen;
+            }
+            fwrite(message, 1, mlen, g_log_file);
+            fwrite("\n", 1, 1, g_log_file);
+            g_log_bytes_written += mlen + 1U;
+            fflush(g_log_file);
+        } else if (!g_log_limit_logged) {
+            static const char kLimitMsg[] = "[log atingiu limite de 8 MB]\n";
+            g_log_limit_logged = true;
+            fwrite(kLimitMsg, 1, sizeof(kLimitMsg) - 1U, g_log_file);
+            fflush(g_log_file);
+        }
     }
     atomic_flag_clear(&g_log_lock);
 }
@@ -104,12 +165,20 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
         atomic_store(&g_session_started, false);
         return 7;
     }
-    fclose(log);
+    while (atomic_flag_test_and_set(&g_log_lock)) {}
+    g_log_file = log;
+    g_log_start_ns = log_monotonic_ns();
+    g_log_bytes_written = 0;
+    g_log_limit_logged = false;
+    atomic_flag_clear(&g_log_lock);
+    atomic_store(&g_next_log_thread_id, 0U);
+    t_log_thread_id = 0U;
     atomic_store(&g_log_ready, true);
     bbios_guest_boot_log("Inicio do diagnostico | CPU Zero-JIT");
     if (bbios_memory_init(direct_bytes, flexible_bytes) != 0) {
         bbios_guest_boot_log("Falha na inicializacao da memoria");
         atomic_store(&g_log_ready, false);
+        close_boot_log_locked();
         atomic_store(&g_session_started, false);
         return 1;
     }
@@ -121,6 +190,7 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
         bbios_guest_boot_log("Dump ausente | copie a pasta games inteira com games/eboot.bin");
         bbios_memory_shutdown();
         atomic_store(&g_log_ready, false);
+        close_boot_log_locked();
         atomic_store(&g_session_started, false);
         return 2;
     }
@@ -148,6 +218,7 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
     if (result != 0) {
         bbios_memory_shutdown();
         atomic_store(&g_log_ready, false);
+        close_boot_log_locked();
         atomic_store(&g_session_started, false);
         return result;
     }
@@ -169,5 +240,7 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
     atomic_store(&g_stop_guest, true);
     bbios_guest_boot_log(atomic_load(&g_guest_failed) ? "Sessao interrompida por erro de CPU" :
                                                        "Sessao do guest terminada");
+    atomic_store(&g_log_ready, false);
+    close_boot_log_locked();
     return atomic_load(&g_guest_failed) ? 5 : 0;
 }
