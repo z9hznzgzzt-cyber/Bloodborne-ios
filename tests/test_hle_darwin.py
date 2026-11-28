@@ -254,6 +254,9 @@ MOCK_DARWIN_IOS_HEADERS: dict[str, str] = {
         #define PTHREAD_ONCE_INIT { 0, {0} }
         #define PTHREAD_MUTEX_RECURSIVE 2
         int pthread_once(pthread_once_t *once, void (*init_routine)(void));
+        int pthread_attr_init(pthread_attr_t *attr);
+        int pthread_attr_destroy(pthread_attr_t *attr);
+        int pthread_attr_setstacksize(pthread_attr_t *attr, size_t stacksize);
         int pthread_mutexattr_init(pthread_mutexattr_t *attr);
         int pthread_mutexattr_destroy(pthread_mutexattr_t *attr);
         int pthread_mutexattr_settype(pthread_mutexattr_t *attr, int type);

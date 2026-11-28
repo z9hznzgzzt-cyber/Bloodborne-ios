@@ -1286,7 +1286,12 @@ uint64_t bbios_thunk_scePthreadCreate(
     }
     gt->os_thread = (HANDLE)th;
 #else
-    if (pthread_create(&gt->os_thread, NULL, guest_thread_bootstrap_posix, gt) != 0) {
+    pthread_attr_t pattr;
+    pthread_attr_init(&pattr);
+    pthread_attr_setstacksize(&pattr, 4U * 1024U * 1024U);
+    int pc_rc = pthread_create(&gt->os_thread, &pattr, guest_thread_bootstrap_posix, gt);
+    pthread_attr_destroy(&pattr);
+    if (pc_rc != 0) {
         gt->in_use = false;
         table_unlock();
         bbios_unmap_memory(stack_mem, (size_t)BBIOS_GUEST_THREAD_STACK_BYTES);

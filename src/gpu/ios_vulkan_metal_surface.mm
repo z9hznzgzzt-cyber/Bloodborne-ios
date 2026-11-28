@@ -306,11 +306,9 @@ bool ensure_gfx_textures_locked(uint32_t width, uint32_t height, uint32_t lut_wi
 
 void present_target_on_metal_layer(id<MTLTexture> targetTex, uint32_t width, uint32_t height) {
     CAMetalLayer *layer = nil;
-    uint32_t target_fps = 30U;
     {
         std::lock_guard<std::mutex> lock(g_gpu_mutex);
         layer = g_gpu.metalLayer;
-        target_fps = (g_gpu.config.target_fps > 0U) ? g_gpu.config.target_fps : 30U;
     }
     if (!layer || !g_gfx_present_pipeline || !targetTex) return;
 
@@ -357,13 +355,7 @@ void present_target_on_metal_layer(id<MTLTexture> targetTex, uint32_t width, uin
                 }
             }];
         }
-#if TARGET_OS_IPHONE
-        const CFTimeInterval min_dt = 1.0 / static_cast<CFTimeInterval>(target_fps);
-        [cmd presentDrawable:drawable afterMinimumDuration:min_dt];
-#else
-        (void)target_fps;
         [cmd presentDrawable:drawable];
-#endif
         [cmd commit];
         [cmd waitUntilCompleted];
     }
@@ -421,14 +413,25 @@ bool execute_live_fullscreen_draw_metal(
             rp.colorAttachments[0].texture = g_gfx_target_tex;
             rp.colorAttachments[0].loadAction = MTLLoadActionClear;
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 0.0, 1.0, 1.0);
             id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
             if (enc) {
+                uint32_t push[32];
+                memcpy(push, draw->push_constants, sizeof(push));
+                if (draw->vs_hash == 0x89CDA9E4U) {
+                    float yoffset = 0.0f, yscale = 0.0f;
+                    memcpy(&yoffset, &push[1], sizeof(float));
+                    memcpy(&yscale, &push[3], sizeof(float));
+                    float mtl_yoffset = 16384.0f - yoffset;
+                    float mtl_yscale = -yscale;
+                    memcpy(&push[1], &mtl_yoffset, sizeof(float));
+                    memcpy(&push[3], &mtl_yscale, sizeof(float));
+                }
                 [enc setRenderPipelineState:pipe];
                 [enc setViewport:MTLViewport{0.0, 0.0, 16384.0, 16384.0, 0.0, 1.0}];
                 [enc setScissorRect:MTLScissorRect{0U, 0U, draw->width, draw->height}];
-                [enc setVertexBytes:draw->push_constants length:sizeof(draw->push_constants) atIndex:0];
-                [enc setFragmentBytes:draw->push_constants length:sizeof(draw->push_constants) atIndex:0];
+                [enc setVertexBytes:push length:sizeof(push) atIndex:0];
+                [enc setFragmentBytes:push length:sizeof(push) atIndex:0];
                 [enc setFragmentTexture:g_gfx_scene_tex atIndex:0];
                 [enc setFragmentTexture:g_gfx_lut_tex atIndex:1];
                 [enc setFragmentSamplerState:g_gfx_sampler atIndex:0];
@@ -474,6 +477,9 @@ bool execute_live_fullscreen_draw_metal(
                         bbios_guest_boot_log(line);
                     }
                     present_target_on_metal_layer(g_gfx_target_tex, draw->width, draw->height);
+                    if (g_gfx_completed_draws == 1U) {
+                        bbios_guest_boot_log("Metal GFX | apresentacao enviada ao CAMetalLayer");
+                    }
                     ok = true;
                 }
             }
