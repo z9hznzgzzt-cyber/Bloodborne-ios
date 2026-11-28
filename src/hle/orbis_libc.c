@@ -915,6 +915,145 @@ static uint64_t hle_libc_atol(
     return parse_guest_int64((const char *)(uintptr_t)s_ptr, NULL, 10, true);
 }
 
+static size_t copy_narrow_from_wide16(const uint16_t *ws, char *buf, size_t cap) {
+    if (!ws || cap == 0U) return 0U;
+    size_t i = 0U;
+    while (i + 1U < cap && ws[i] != 0U && ws[i] < 128U) {
+        buf[i] = (char)ws[i];
+        i++;
+    }
+    buf[i] = '\0';
+    return i;
+}
+
+static uint64_t hle_libc_wcstol(
+    uint64_t ws_ptr, uint64_t end_ptr, uint64_t base,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (ws_ptr == 0ULL) return 0ULL;
+    const uint16_t *ws = (const uint16_t *)(uintptr_t)ws_ptr;
+    char buf[128];
+    (void)copy_narrow_from_wide16(ws, buf, sizeof(buf));
+    char *ep = NULL;
+    uint64_t res = parse_guest_int64(buf, &ep, (int)base, true);
+    if (end_ptr != 0ULL) {
+        size_t consumed = ep ? (size_t)(ep - buf) : 0U;
+        *(uint64_t *)(uintptr_t)end_ptr = (uint64_t)(uintptr_t)(ws + consumed);
+    }
+    return res;
+}
+
+static double parse_guest_float64(const char *str, const char **out_end, long pten) {
+    if (!str) {
+        if (out_end) *out_end = NULL;
+        return 0.0;
+    }
+    const char *p = str;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    bool neg = false;
+    if (*p == '-') { neg = true; p++; }
+    else if (*p == '+') { p++; }
+
+    double val = 0.0;
+    bool any = false;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10.0 + (double)(*p - '0');
+        p++;
+        any = true;
+    }
+    if (*p == '.') {
+        p++;
+        double frac = 0.1;
+        while (*p >= '0' && *p <= '9') {
+            val += (double)(*p - '0') * frac;
+            frac *= 0.1;
+            p++;
+            any = true;
+        }
+    }
+    if (any && (*p == 'e' || *p == 'E')) {
+        const char *exp_start = p;
+        p++;
+        bool exp_neg = false;
+        if (*p == '-') { exp_neg = true; p++; }
+        else if (*p == '+') { p++; }
+        if (*p >= '0' && *p <= '9') {
+            long e = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (e < 10000) e = e * 10 + (*p - '0');
+                p++;
+            }
+            pten += exp_neg ? -e : e;
+        } else {
+            p = exp_start;
+        }
+    }
+    if (!any) {
+        if (out_end) *out_end = str;
+        return 0.0;
+    }
+    if (pten != 0) {
+        val *= pow(10.0, (double)pten);
+    }
+    if (out_end) *out_end = p;
+    return neg ? -val : val;
+}
+
+static uint64_t hle_libc_Stod(
+    uint64_t s_ptr, uint64_t end_ptr, uint64_t pten,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9;
+    const char *s = (const char *)(uintptr_t)s_ptr;
+    const char *ep = NULL;
+    double v = parse_guest_float64(s, &ep, (long)(int64_t)pten);
+    if (end_ptr != 0ULL) *(uint64_t *)(uintptr_t)end_ptr = (uint64_t)(uintptr_t)ep;
+    if (ctx) ctx->ymm[0].f64[0] = v;
+    return 0ULL;
+}
+
+static uint64_t hle_libc_WStof(
+    uint64_t ws_ptr, uint64_t end_ptr, uint64_t pten,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9;
+    const uint16_t *ws = (const uint16_t *)(uintptr_t)ws_ptr;
+    char buf[128];
+    buf[0] = '\0';
+    if (ws) (void)copy_narrow_from_wide16(ws, buf, sizeof(buf));
+    const char *ep = NULL;
+    double v = ws ? parse_guest_float64(buf, &ep, (long)(int64_t)pten) : 0.0;
+    if (end_ptr != 0ULL && ws) {
+        size_t consumed = ep ? (size_t)(ep - buf) : 0U;
+        *(uint64_t *)(uintptr_t)end_ptr = (uint64_t)(uintptr_t)(ws + consumed);
+    }
+    if (ctx) {
+        ctx->ymm[0].u64[0] = 0ULL;
+        ctx->ymm[0].f32[0] = (float)v;
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_libc_WStod(
+    uint64_t ws_ptr, uint64_t end_ptr, uint64_t pten,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9;
+    const uint16_t *ws = (const uint16_t *)(uintptr_t)ws_ptr;
+    char buf[128];
+    buf[0] = '\0';
+    if (ws) (void)copy_narrow_from_wide16(ws, buf, sizeof(buf));
+    const char *ep = NULL;
+    double v = ws ? parse_guest_float64(buf, &ep, (long)(int64_t)pten) : 0.0;
+    if (end_ptr != 0ULL && ws) {
+        size_t consumed = ep ? (size_t)(ep - buf) : 0U;
+        *(uint64_t *)(uintptr_t)end_ptr = (uint64_t)(uintptr_t)(ws + consumed);
+    }
+    if (ctx) ctx->ymm[0].f64[0] = v;
+    return 0ULL;
+}
+
 static uint64_t hle_libc_qsort(
     uint64_t base_ptr, uint64_t nmemb, uint64_t size,
     uint64_t compar_rip, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
@@ -1705,6 +1844,114 @@ static uint64_t hle_math_dinkum_flog(
     return 0;
 }
 
+static uint64_t hle_math_dinkum_log(
+    uint64_t base_flag, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        double x = ctx->ymm[0].f64[0];
+        ctx->ymm[0].f64[0] = ((int32_t)base_flag == 0) ? log(x) : log10(x);
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_ldexpf(
+    uint64_t exp_val, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        float x = ctx->ymm[0].f32[0];
+        ctx->ymm[0].u64[0] = 0ULL;
+        ctx->ymm[0].f32[0] = x * exp2f((float)(int32_t)exp_val);
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_ldexp(
+    uint64_t exp_val, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        double x = ctx->ymm[0].f64[0];
+        ctx->ymm[0].f64[0] = x * exp2((double)(int32_t)exp_val);
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_modff(
+    uint64_t iptr, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        float x = ctx->ymm[0].f32[0];
+        float int_part = (x >= 0.0f) ? floorf(x) : ceilf(x);
+        if (iptr != 0ULL) *(float *)(uintptr_t)iptr = int_part;
+        ctx->ymm[0].u64[0] = 0ULL;
+        ctx->ymm[0].f32[0] = x - int_part;
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_modf(
+    uint64_t iptr, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        double x = ctx->ymm[0].f64[0];
+        double int_part = (x >= 0.0) ? floor(x) : ceil(x);
+        if (iptr != 0ULL) *(double *)(uintptr_t)iptr = int_part;
+        ctx->ymm[0].f64[0] = x - int_part;
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_tanhf(
+    uint64_t rdi, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        float x = ctx->ymm[0].f32[0];
+        float ep = expf(x), em = expf(-x);
+        ctx->ymm[0].u64[0] = 0ULL;
+        ctx->ymm[0].f32[0] = (ep - em) / (ep + em);
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_dinkum_fcosh(
+    uint64_t rdi, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        float x = ctx->ymm[0].f32[0];
+        float y = ctx->ymm[1].f32[0];
+        ctx->ymm[0].u64[0] = 0ULL;
+        ctx->ymm[0].f32[0] = y * 0.5f * (expf(x) + expf(-x));
+    }
+    return 0ULL;
+}
+
+static uint64_t hle_math_dinkum_fsinh(
+    uint64_t rdi, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (ctx) {
+        float x = ctx->ymm[0].f32[0];
+        float y = ctx->ymm[1].f32[0];
+        ctx->ymm[0].u64[0] = 0ULL;
+        ctx->ymm[0].f32[0] = y * 0.5f * (expf(x) - expf(-x));
+    }
+    return 0ULL;
+}
+
 /* =========================================================================
  * 7b. Sony / Dinkumware Locale & Ctype Tables (_Getpctype / _Getptolower / _Getptoupper)
  * ========================================================================= */
@@ -1889,6 +2136,11 @@ void bbios_register_libc_nids(void) {
     bbios_hle_register_nid("libc", "fPxypibz2MY", "atoi", hle_libc_atoi);
     bbios_hle_register_nid("libc", "+my9jdHCMIQ", "atol", hle_libc_atol);
     bbios_hle_register_nid("libc", "fLcU5G6Qrjs", "atoll", hle_libc_atol);
+    bbios_hle_register_nid("libc", "d3dMyWORw8A", "wcstol", hle_libc_wcstol);
+    bbios_hle_register_nid("libc", "34nH7v2xvNQ", "wcstoll", hle_libc_wcstol);
+    bbios_hle_register_nid("libc", "c41UEHVtiEA", "_Stod", hle_libc_Stod);
+    bbios_hle_register_nid("libc", "GUuiOcxL-r0", "_WStof", hle_libc_WStof);
+    bbios_hle_register_nid("libc", "4nRn+exUJAM", "_WStod", hle_libc_WStod);
 
     bbios_hle_register_nid("libc", "AEJdIVZTEmo", "qsort", hle_libc_qsort);
     bbios_hle_register_nid("libc", "NesIgTmfF0Q", "bsearch", hle_libc_bsearch);
@@ -1969,6 +2221,14 @@ void bbios_register_libc_nids(void) {
     bbios_hle_register_nid("libc", "cCXjU72Z0Ow", "_Sin", hle_math_dinkum_sin);
     bbios_hle_register_nid("libc", "ZtjspkJQ+vw", "_FSin", hle_math_dinkum_fsin);
     bbios_hle_register_nid("libc", "jjjRS7l1MPM", "_FLog", hle_math_dinkum_flog);
+    bbios_hle_register_nid("libc", "zXCi78bYrEI", "_Log", hle_math_dinkum_log);
+    bbios_hle_register_nid("libc", "kn0yiYeExgA", "ldexpf", hle_math_ldexpf);
+    bbios_hle_register_nid("libc", "JrwFIMzKNr0", "ldexp", hle_math_ldexp);
+    bbios_hle_register_nid("libc", "3+UPM-9E6xY", "modff", hle_math_modff);
+    bbios_hle_register_nid("libc", "0WMHDb5Dt94", "modf", hle_math_modf);
+    bbios_hle_register_nid("libc", "SAd0Z3wKwLA", "tanhf", hle_math_tanhf);
+    bbios_hle_register_nid("libc", "PdnFCFqKGqA", "_FCosh", hle_math_dinkum_fcosh);
+    bbios_hle_register_nid("libc", "O4L+0oCN9zA", "_FSinh", hle_math_dinkum_fsinh);
     bbios_hle_register_nid("libc", "ZE6RNL+eLbk", "tanf", hle_math_tanf);
     bbios_hle_register_nid("libc", "T7uyNqP7vQA", "tan", hle_math_tan);
     bbios_hle_register_nid("libc", "QI-x0SL8jhw", "acosf", hle_math_acosf);

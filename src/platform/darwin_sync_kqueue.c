@@ -56,10 +56,12 @@ typedef struct bbios_orbis_kevent {
 #pragma pack(pop)
 
 typedef struct bbios_user_ev_slot {
-    bool     registered;
-    bool     triggered;
+    bool      registered;
+    bool      triggered;
+    int16_t   filter;
     uintptr_t ident;
-    uint64_t udata;
+    int64_t   data;
+    uint64_t  udata;
 } bbios_user_ev_slot_t;
 
 typedef struct bbios_equeue_entry {
@@ -139,6 +141,9 @@ static bbios_cond_entry_t   g_conds[BBIOS_MAX_SYNC_OBJECTS];
 static bbios_rwlock_entry_t g_rwlocks[BBIOS_MAX_SYNC_OBJECTS];
 static bbios_guest_thread_t g_threads[BBIOS_MAX_GUEST_THREADS];
 static _Thread_local uint64_t t_current_guest_thread_handle = BBIOS_THREAD_HANDLE_BASE;
+#define BBIOS_MAX_PTHREAD_KEYS 128
+static bool g_pthread_keys_used[BBIOS_MAX_PTHREAD_KEYS];
+static _Thread_local uint64_t t_pthread_key_values[BBIOS_MAX_PTHREAD_KEYS];
 
 #if defined(_WIN32)
 static BOOL CALLBACK init_table_lock_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -202,6 +207,7 @@ void bbios_darwin_sync_reset(void) {
             g_rwlocks[i].in_use = false;
         }
     }
+    memset(g_pthread_keys_used, 0, sizeof(g_pthread_keys_used));
     table_unlock();
 }
 
@@ -296,19 +302,25 @@ uint64_t bbios_thunk_sceKernelDeleteEqueue(
     return BBIOS_ORBIS_OK;
 }
 
-uint64_t bbios_thunk_sceKernelAddUserEvent(
-    uint64_t eq_handle, uint64_t event_id, uint64_t rdx,
-    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+static uintptr_t encode_kqueue_ident(int16_t filter, uint64_t ident) {
+    if (filter == BBIOS_ORBIS_EVFILT_VIDEO_OUT) {
+        return (uintptr_t)(0x564F00000000ULL | (ident & 0xFFFFFFFFULL));
+    }
+    if (filter == BBIOS_ORBIS_EVFILT_GRAPHICS_CORE) {
+        return (uintptr_t)(0x474300000000ULL | (ident & 0xFFFFFFFFULL));
+    }
+    return (uintptr_t)ident;
+}
+
+uint64_t bbios_equeue_add_kernel_event(
+    uint64_t eq_handle, uint64_t ident, int16_t filter, uint64_t udata
 ) {
-    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     bbios_equeue_entry_t *eq = resolve_equeue(eq_handle);
     if (!eq) return BBIOS_ORBIS_ERROR_EBADF;
 
-    uintptr_t ident = (uintptr_t)(int32_t)event_id;
-
 #if defined(__APPLE__)
     struct kevent kev;
-    EV_SET(&kev, ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    EV_SET(&kev, encode_kqueue_ident(filter, ident), EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
     if (kevent(eq->kq_fd, &kev, 1, NULL, 0, NULL) < 0) {
         return BBIOS_ORBIS_ERROR_EINVAL;
     }
@@ -321,7 +333,9 @@ uint64_t bbios_thunk_sceKernelAddUserEvent(
 
     int free_idx = -1;
     for (int i = 0; i < BBIOS_MAX_USER_EVENTS_PER_EQ; ++i) {
-        if (eq->user_events[i].registered && eq->user_events[i].ident == ident) {
+        if (eq->user_events[i].registered &&
+            eq->user_events[i].filter == filter &&
+            eq->user_events[i].ident == (uintptr_t)ident) {
             free_idx = i;
             break;
         }
@@ -332,8 +346,10 @@ uint64_t bbios_thunk_sceKernelAddUserEvent(
     if (free_idx >= 0) {
         eq->user_events[free_idx].registered = true;
         eq->user_events[free_idx].triggered  = false;
-        eq->user_events[free_idx].ident      = ident;
-        eq->user_events[free_idx].udata      = 0;
+        eq->user_events[free_idx].filter     = filter;
+        eq->user_events[free_idx].ident      = (uintptr_t)ident;
+        eq->user_events[free_idx].data       = 0;
+        eq->user_events[free_idx].udata      = udata;
     }
 
 #if defined(_WIN32)
@@ -344,19 +360,15 @@ uint64_t bbios_thunk_sceKernelAddUserEvent(
     return (free_idx >= 0) ? BBIOS_ORBIS_OK : BBIOS_ORBIS_ERROR_ENOMEM;
 }
 
-uint64_t bbios_thunk_sceKernelDeleteUserEvent(
-    uint64_t eq_handle, uint64_t event_id, uint64_t rdx,
-    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+uint64_t bbios_equeue_delete_kernel_event(
+    uint64_t eq_handle, uint64_t ident, int16_t filter
 ) {
-    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     bbios_equeue_entry_t *eq = resolve_equeue(eq_handle);
     if (!eq) return BBIOS_ORBIS_ERROR_EBADF;
 
-    uintptr_t ident = (uintptr_t)(int32_t)event_id;
-
 #if defined(__APPLE__)
     struct kevent kev;
-    EV_SET(&kev, ident, EVFILT_USER, EV_DELETE, 0, 0, NULL);
+    EV_SET(&kev, encode_kqueue_ident(filter, ident), EVFILT_USER, EV_DELETE, 0, 0, NULL);
     (void)kevent(eq->kq_fd, &kev, 1, NULL, 0, NULL);
     pthread_mutex_lock(&eq->lock);
 #elif defined(_WIN32)
@@ -366,7 +378,9 @@ uint64_t bbios_thunk_sceKernelDeleteUserEvent(
 #endif
 
     for (int i = 0; i < BBIOS_MAX_USER_EVENTS_PER_EQ; ++i) {
-        if (eq->user_events[i].registered && eq->user_events[i].ident == ident) {
+        if (eq->user_events[i].registered &&
+            eq->user_events[i].filter == filter &&
+            eq->user_events[i].ident == (uintptr_t)ident) {
             eq->user_events[i].registered = false;
             eq->user_events[i].triggered  = false;
             break;
@@ -379,6 +393,75 @@ uint64_t bbios_thunk_sceKernelDeleteUserEvent(
     pthread_mutex_unlock(&eq->lock);
 #endif
     return BBIOS_ORBIS_OK;
+}
+
+void bbios_equeue_trigger_kernel_event(int16_t filter, uint64_t ident, int64_t data) {
+    table_lock();
+    for (int q = 0; q < BBIOS_MAX_EQUEUES; ++q) {
+        bbios_equeue_entry_t *eq = &g_equeues[q];
+        if (!eq->in_use) continue;
+
+        bool found = false;
+        uint64_t slot_udata = 0;
+#if defined(_WIN32)
+        EnterCriticalSection(&eq->lock);
+#else
+        pthread_mutex_lock(&eq->lock);
+#endif
+        for (int i = 0; i < BBIOS_MAX_USER_EVENTS_PER_EQ; ++i) {
+            if (eq->user_events[i].registered &&
+                eq->user_events[i].filter == filter &&
+                eq->user_events[i].ident == (uintptr_t)ident) {
+                eq->user_events[i].triggered = true;
+                eq->user_events[i].data      = data;
+                slot_udata                   = eq->user_events[i].udata;
+                found = true;
+                break;
+            }
+        }
+#if defined(__APPLE__)
+        pthread_mutex_unlock(&eq->lock);
+        if (found) {
+            struct kevent kev;
+            EV_SET(&kev, encode_kqueue_ident(filter, ident), EVFILT_USER, 0,
+                   NOTE_TRIGGER, (intptr_t)data, (void *)(uintptr_t)slot_udata);
+            (void)kevent(eq->kq_fd, &kev, 1, NULL, 0, NULL);
+        }
+#elif defined(_WIN32)
+        (void)slot_udata;
+        if (found) {
+            WakeAllConditionVariable(&eq->cv);
+        }
+        LeaveCriticalSection(&eq->lock);
+#else
+        (void)slot_udata;
+        if (found) {
+            pthread_cond_broadcast(&eq->cv);
+        }
+        pthread_mutex_unlock(&eq->lock);
+#endif
+    }
+    table_unlock();
+}
+
+uint64_t bbios_thunk_sceKernelAddUserEvent(
+    uint64_t eq_handle, uint64_t event_id, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    return bbios_equeue_add_kernel_event(
+        eq_handle, (uint64_t)(uintptr_t)(int32_t)event_id, BBIOS_ORBIS_EVFILT_USER, 0ULL
+    );
+}
+
+uint64_t bbios_thunk_sceKernelDeleteUserEvent(
+    uint64_t eq_handle, uint64_t event_id, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    return bbios_equeue_delete_kernel_event(
+        eq_handle, (uint64_t)(uintptr_t)(int32_t)event_id, BBIOS_ORBIS_EVFILT_USER
+    );
 }
 
 uint64_t bbios_thunk_sceKernelTriggerUserEvent(
@@ -399,8 +482,11 @@ uint64_t bbios_thunk_sceKernelTriggerUserEvent(
 #endif
 
     for (int i = 0; i < BBIOS_MAX_USER_EVENTS_PER_EQ; ++i) {
-        if (eq->user_events[i].registered && eq->user_events[i].ident == ident) {
+        if (eq->user_events[i].registered &&
+            eq->user_events[i].filter == BBIOS_ORBIS_EVFILT_USER &&
+            eq->user_events[i].ident == ident) {
             eq->user_events[i].triggered = true;
+            eq->user_events[i].data      = 0;
             eq->user_events[i].udata     = udata;
             found = true;
             break;
@@ -473,16 +559,39 @@ uint64_t bbios_thunk_sceKernelWaitEqueue(
         return BBIOS_ORBIS_ERROR_ETIMEDOUT;
     }
 
+    pthread_mutex_lock(&eq->lock);
     for (int i = 0; i < n; ++i) {
-        guest_evs[i].ident  = (uint64_t)host_evs[i].ident;
-        guest_evs[i].filter = (host_evs[i].filter == EVFILT_USER)
-                              ? BBIOS_ORBIS_EVFILT_USER
-                              : (int16_t)host_evs[i].filter;
+        uint64_t raw_ident = (uint64_t)host_evs[i].ident;
+        int16_t  out_filt  = (host_evs[i].filter == EVFILT_USER)
+                             ? BBIOS_ORBIS_EVFILT_USER
+                             : (int16_t)host_evs[i].filter;
+        int64_t  out_data  = (int64_t)host_evs[i].data;
+        uint64_t out_udata = (uint64_t)(uintptr_t)host_evs[i].udata;
+
+        uint64_t tag = raw_ident >> 32;
+        if (tag == 0x564FULL || tag == 0x4743ULL) {
+            out_filt  = (tag == 0x564FULL) ? BBIOS_ORBIS_EVFILT_VIDEO_OUT : BBIOS_ORBIS_EVFILT_GRAPHICS_CORE;
+            raw_ident = raw_ident & 0xFFFFFFFFULL;
+            for (int s = 0; s < BBIOS_MAX_USER_EVENTS_PER_EQ; ++s) {
+                if (eq->user_events[s].registered &&
+                    eq->user_events[s].filter == out_filt &&
+                    eq->user_events[s].ident == (uintptr_t)raw_ident) {
+                    eq->user_events[s].triggered = false;
+                    out_data  = eq->user_events[s].data;
+                    out_udata = eq->user_events[s].udata;
+                    break;
+                }
+            }
+        }
+
+        guest_evs[i].ident  = raw_ident;
+        guest_evs[i].filter = out_filt;
         guest_evs[i].flags  = host_evs[i].flags;
         guest_evs[i].fflags = host_evs[i].fflags;
-        guest_evs[i].data   = (int64_t)host_evs[i].data;
-        guest_evs[i].udata  = (uint64_t)(uintptr_t)host_evs[i].udata;
+        guest_evs[i].data   = out_data;
+        guest_evs[i].udata  = out_udata;
     }
+    pthread_mutex_unlock(&eq->lock);
     if (guest_out_num) *guest_out_num = n;
     return BBIOS_ORBIS_OK;
 
@@ -500,10 +609,10 @@ uint64_t bbios_thunk_sceKernelWaitEqueue(
             if (eq->user_events[i].registered && eq->user_events[i].triggered) {
                 eq->user_events[i].triggered   = false; /* EV_CLEAR semantics */
                 guest_evs[collected].ident     = (uint64_t)eq->user_events[i].ident;
-                guest_evs[collected].filter    = BBIOS_ORBIS_EVFILT_USER;
+                guest_evs[collected].filter    = eq->user_events[i].filter;
                 guest_evs[collected].flags     = 0x0020; /* EV_CLEAR */
                 guest_evs[collected].fflags    = 0;
-                guest_evs[collected].data      = 0;
+                guest_evs[collected].data      = eq->user_events[i].data;
                 guest_evs[collected].udata     = eq->user_events[i].udata;
                 collected++;
             }
@@ -544,10 +653,10 @@ uint64_t bbios_thunk_sceKernelWaitEqueue(
             if (eq->user_events[i].registered && eq->user_events[i].triggered) {
                 eq->user_events[i].triggered   = false;
                 guest_evs[collected].ident     = (uint64_t)eq->user_events[i].ident;
-                guest_evs[collected].filter    = BBIOS_ORBIS_EVFILT_USER;
+                guest_evs[collected].filter    = eq->user_events[i].filter;
                 guest_evs[collected].flags     = 0x0020;
                 guest_evs[collected].fflags    = 0;
-                guest_evs[collected].data      = 0;
+                guest_evs[collected].data      = eq->user_events[i].data;
                 guest_evs[collected].udata     = eq->user_events[i].udata;
                 collected++;
             }
@@ -1267,7 +1376,113 @@ static uint64_t hle_posix_pthread_create(
     uint64_t arg_rdi, uint64_t r8, uint64_t r9, bbios_x64_context_t *parent_ctx
 ) {
     (void)r8;
-    return bbios_thunk_scePthreadCreate(out_thread_ptr, attr_ptr, start_routine_rip, arg_rdi, 0ULL, r9, parent_ctx);
+    uint64_t rc = bbios_thunk_scePthreadCreate(out_thread_ptr, attr_ptr, start_routine_rip, arg_rdi, 0ULL, r9, parent_ctx);
+    return (rc == BBIOS_ORBIS_OK) ? 0ULL : (rc & 0xFFFFULL);
+}
+
+static uint64_t hle_posix_pthread_create_name_np(
+    uint64_t out_thread_ptr, uint64_t attr_ptr, uint64_t start_routine_rip,
+    uint64_t arg_rdi, uint64_t name_ptr, uint64_t r9, bbios_x64_context_t *parent_ctx
+) {
+    uint64_t rc = bbios_thunk_scePthreadCreate(out_thread_ptr, attr_ptr, start_routine_rip, arg_rdi, name_ptr, r9, parent_ctx);
+    return (rc == BBIOS_ORBIS_OK) ? 0ULL : (rc & 0xFFFFULL);
+}
+
+static uint64_t hle_posix_sleep(
+    uint64_t seconds, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)bbios_thunk_sceKernelUsleep((uint32_t)seconds * 1000000ULL, rsi, rdx, rcx, r8, r9, ctx);
+    return 0ULL;
+}
+
+static uint64_t hle_scePthreadEqual(
+    uint64_t a, uint64_t b, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    return (a == b) ? 1ULL : 0ULL;
+}
+
+static uint64_t hle_scePthreadKeyCreate(
+    uint64_t out_key_ptr, uint64_t dtor_rip, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)dtor_rip; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (out_key_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    table_lock();
+    for (uint32_t i = 0; i < BBIOS_MAX_PTHREAD_KEYS; ++i) {
+        if (!g_pthread_keys_used[i]) {
+            g_pthread_keys_used[i] = true;
+            *(uint32_t *)(uintptr_t)out_key_ptr = i + 1U;
+            table_unlock();
+            return BBIOS_ORBIS_OK;
+        }
+    }
+    table_unlock();
+    return BBIOS_ORBIS_ERROR_ENOMEM;
+}
+
+static uint64_t hle_scePthreadKeyDelete(
+    uint64_t key, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    uint32_t k = (uint32_t)key;
+    if (k == 0 || k > BBIOS_MAX_PTHREAD_KEYS) return BBIOS_ORBIS_ERROR_EINVAL;
+    table_lock();
+    g_pthread_keys_used[k - 1U] = false;
+    table_unlock();
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_scePthreadSetspecific(
+    uint64_t key, uint64_t val, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    uint32_t k = (uint32_t)key;
+    if (k == 0 || k > BBIOS_MAX_PTHREAD_KEYS || !g_pthread_keys_used[k - 1U]) {
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
+    t_pthread_key_values[k - 1U] = val;
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_scePthreadGetspecific(
+    uint64_t key, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    uint32_t k = (uint32_t)key;
+    if (k == 0 || k > BBIOS_MAX_PTHREAD_KEYS || !g_pthread_keys_used[k - 1U]) {
+        return 0ULL;
+    }
+    return t_pthread_key_values[k - 1U];
+}
+
+static uint64_t hle_scePthreadOnce(
+    uint64_t once_ptr, uint64_t init_rip, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9;
+    if (once_ptr == 0 || init_rip == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    table_lock();
+    int32_t *state = (int32_t *)(uintptr_t)once_ptr;
+    bool need_run = (*state == 0);
+    if (need_run) *state = 1;
+    table_unlock();
+    bbios_guest_thread_runner_fn_t runner = bbios_hle_get_guest_thread_runner();
+    if (need_run && ctx && runner && ctx->rsp >= 512ULL) {
+        bbios_x64_context_t sub = *ctx;
+        uint64_t ret_slot = ((ctx->rsp - 256ULL) & ~15ULL) - 8ULL;
+        *(uint64_t *)(uintptr_t)ret_slot = 0ULL;
+        sub.rsp = ret_slot;
+        sub.rip = init_rip;
+        sub.trap_reason = 0U;
+        runner(&sub);
+    }
+    return BBIOS_ORBIS_OK;
 }
 
 static uint64_t hle_pthread_attr_noop(
@@ -1359,7 +1574,23 @@ void bbios_register_darwin_sync_nids(void) {
     bbios_hle_register_nid("libkernel", "mkx2fVhNMsg", "pthread_cond_broadcast", bbios_thunk_scePthreadCondBroadcast);
 
     bbios_hle_register_nid("libkernel", "OxhIB8LB-PQ", "pthread_create", hle_posix_pthread_create);
+    bbios_hle_register_nid("libkernel", "Jmi+9w9u0E4", "pthread_create_name_np", hle_posix_pthread_create_name_np);
+    bbios_hle_register_nid("libkernel", "wtkt-teR1so", "pthread_attr_init", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "zHchY8ft5pk", "pthread_attr_destroy", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "E+tyo3lp5Lw", "pthread_attr_setdetachstate", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "2Q0z6rnBrTE", "pthread_attr_setstacksize", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "euKRgm0Vn2M", "pthread_attr_setschedparam", hle_pthread_attr_noop);
     bbios_hle_register_nid("libkernel", "h9CcP3J0oVM", "pthread_join", bbios_thunk_scePthreadJoin);
     bbios_hle_register_nid("libkernel", "EotR8a3ASf4", "pthread_self", bbios_thunk_scePthreadSelf);
+    bbios_hle_register_nid("libkernel", "FJrT5LuUBAU", "pthread_exit", bbios_thunk_scePthreadExit);
     bbios_hle_register_nid("libkernel", "QcteRwbsnV0", "usleep", bbios_thunk_sceKernelUsleep);
+    bbios_hle_register_nid("libkernel", "0wu33hunNdE", "sleep", hle_posix_sleep);
+    bbios_hle_register_nid("libkernel", "yS8U2TGCe1A", "nanosleep", bbios_thunk_sceKernelNanosleep);
+    bbios_hle_register_nid("libkernel", "6XG4B33N09g", "sched_yield", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "3PtV6p3QNX4", "scePthreadEqual", hle_scePthreadEqual);
+    bbios_hle_register_nid("libkernel", "14bOACANTBo", "scePthreadOnce", hle_scePthreadOnce);
+    bbios_hle_register_nid("libkernel", "geDaqgH9lTg", "scePthreadKeyCreate", hle_scePthreadKeyCreate);
+    bbios_hle_register_nid("libkernel", "PrdHuuDekhY", "scePthreadKeyDelete", hle_scePthreadKeyDelete);
+    bbios_hle_register_nid("libkernel", "+BzXYkqYeLE", "scePthreadSetspecific", hle_scePthreadSetspecific);
+    bbios_hle_register_nid("libkernel", "eoht7mQOCmo", "scePthreadGetspecific", hle_scePthreadGetspecific);
 }

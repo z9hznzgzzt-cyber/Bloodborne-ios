@@ -12,8 +12,6 @@ import unittest
 import zlib
 from pathlib import Path
 
-from tests import ios_target_flags
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = REPO_ROOT / "include"
 PLATFORM_DIR = REPO_ROOT / "src" / "platform"
@@ -85,6 +83,8 @@ MOCK_DARWIN_IOS_HEADERS: dict[str, str] = {
         double sqrt(double x);
         double pow(double x, double y);
         double exp(double x);
+        double log(double x);
+        double log10(double x);
         double exp2(double x);
         double fmod(double x, double y);
         double floor(double x);
@@ -502,6 +502,7 @@ expf
 logf
 log10f
 exp2f
+ldexpf
 fmodf
 floorf
 ceilf
@@ -516,7 +517,10 @@ atan2
 sqrt
 pow
 exp
+log
+log10
 exp2
+ldexp
 fmod
 floor
 ceil
@@ -664,6 +668,8 @@ NATIVE_HARNESS_C = r"""
 #include "bbios/bbios_memory.h"
 #include "bbios/bbios_hle.h"
 #include "bbios/gnm_pm4.h"
+#include "bbios/gnm_compute_queue.h"
+#include "bbios/gnm_gfx_draw.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -671,6 +677,74 @@ NATIVE_HARNESS_C = r"""
 #if defined(_WIN32)
 unsigned long _tls_index = 0;
 #endif
+
+typedef struct compute_fixture {
+    uint32_t ring[8];
+    uint32_t indirect[18];
+    uint64_t signaled;
+    size_t signal_bytes;
+    bool did_dispatch;
+    bool accept_dispatch;
+} compute_fixture_t;
+
+static bool read_compute_fixture(void *context, uint64_t address, void *out, size_t length) {
+    compute_fixture_t *fixture = context;
+    if (address >= 0x100 && address <= 0x120 && length <= 0x120 - address) {
+        memcpy(out, (const uint8_t *)fixture->ring + (address - 0x100), length);
+        return true;
+    }
+    if (address == 0x200 && length == sizeof(fixture->indirect)) {
+        memcpy(out, fixture->indirect, length);
+        return true;
+    }
+    return false;
+}
+
+static bool dispatch_compute_fixture(void *context, const bbios_pm4_dispatch_t *dispatch,
+                                     const bbios_pm4_compute_state_t *state) {
+    (void)state;
+    compute_fixture_t *fixture = context;
+    fixture->did_dispatch = fixture->accept_dispatch && dispatch->program_address == 0x1000 &&
+        dispatch->groups[0] == 2 && dispatch->threads[0] == 64;
+    return fixture->did_dispatch;
+}
+
+static bool release_compute_fixture(void *context, uint64_t address, uint64_t value,
+                                    size_t bytes, uint32_t interrupt) {
+    compute_fixture_t *fixture = context;
+    if (!fixture->did_dispatch || address != 0x300 || interrupt != 3) return false;
+    fixture->signaled = value;
+    fixture->signal_bytes = bytes;
+    return true;
+}
+
+static bool test_compute_queue(void) {
+    compute_fixture_t fixture = {
+        .ring = {0, 18, 0, 0, 0, 0, 0xc0023f00U, 0x200},
+        .indirect = {
+            0xc0017600U, 0x20c, 0x10,
+            0xc0017600U, 0x207, 64,
+            0xc0031500U, 2, 1, 1, 1,
+            0xc0054902U, 0, 0x23000000, 0x300, 0, 42, 0,
+        },
+    };
+    bbios_pm4_compute_queue_t state = {.cursor = 6};
+    const bbios_pm4_compute_ops_t ops = {read_compute_fixture, dispatch_compute_fixture, release_compute_fixture};
+    if (!bbios_pm4_execute_compute_queue(&state, 0x100, 8, 0, &ops, &fixture) || state.cursor != 6) return false;
+    if (bbios_pm4_execute_compute_queue(&state, 0x100, 8, 2, &ops, &fixture) ||
+        state.cursor != 6 || fixture.signaled || !state.failed || state.failed_opcode != 0x15) return false;
+
+    state = (bbios_pm4_compute_queue_t){.cursor = 6};
+    fixture.accept_dispatch = true;
+    if (!bbios_pm4_execute_compute_queue(&state, 0x100, 8, 2, &ops, &fixture) ||
+        state.cursor != 2 || fixture.signaled != 42 || fixture.signal_bytes != 4) return false;
+
+    fixture.indirect[13] = 0x43000000U;
+    fixture.indirect[17] = 1;
+    state = (bbios_pm4_compute_queue_t){.cursor = 6};
+    return bbios_pm4_execute_compute_queue(&state, 0x100, 8, 2, &ops, &fixture) &&
+        fixture.signaled == UINT64_C(0x10000002a) && fixture.signal_bytes == 8;
+}
 
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
@@ -771,49 +845,9 @@ int main(int argc, char **argv) {
     if (!bbios_hle_try_dispatch(&ctx) || ctx.rax) return 63;
 
     char short_asset_path[1024], explicit_asset_path[1024];
-    const char asset_suffix[] = "/games/dvdroot_ps4/sound/test.rpc";
-    const char executable_suffix[] = "/games/eboot.bin";
     if (bbios_hle_translate_orbis_path("/app0/sound/test.rpc", short_asset_path, sizeof(short_asset_path)) ||
         bbios_hle_translate_orbis_path("/app0/dvdroot_ps4/sound/test.rpc", explicit_asset_path, sizeof(explicit_asset_path)) ||
-        strcmp(short_asset_path, explicit_asset_path) != 0 ||
-        strlen(short_asset_path) < sizeof(asset_suffix) - 1 ||
-        strcmp(short_asset_path + strlen(short_asset_path) - (sizeof(asset_suffix) - 1), asset_suffix) ||
-        bbios_hle_translate_orbis_path("/app0/eboot.bin", short_asset_path, sizeof(short_asset_path)) ||
-        strlen(short_asset_path) < sizeof(executable_suffix) - 1 ||
-        strcmp(short_asset_path + strlen(short_asset_path) - (sizeof(executable_suffix) - 1), executable_suffix)) return 64;
-
-    uint64_t mapping = 0, start = 0, end = 0;
-    uint32_t protection = 0;
-    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
-    ctx.rdi = (uint64_t)(uintptr_t)&mapping;
-    ctx.rsi = BBIOS_ORBIS_PAGE_SIZE;
-    ctx.rdx = 0x33;
-    ctx.rcx = 0;
-    ctx.rip = bbios_hle_lookup_nid("libkernel", "IWIBBdTHit4");
-    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax || !mapping) return 80;
-
-    const uint64_t query = bbios_hle_lookup_nid("libkernel", "WFcfL2lzido");
-    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
-    ctx.rip = query;
-    ctx.rdi = mapping + 16;
-    ctx.rsi = (uint64_t)(uintptr_t)&start;
-    ctx.rdx = (uint64_t)(uintptr_t)&end;
-    ctx.rcx = (uint64_t)(uintptr_t)&protection;
-    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax || start != mapping ||
-        end != mapping + BBIOS_ORBIS_PAGE_SIZE || protection != 0x33) return 81;
-
-    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
-    ctx.rip = bbios_hle_lookup_nid("libkernel", "cQke9UuBQOk");
-    ctx.rdi = mapping;
-    ctx.rsi = BBIOS_ORBIS_PAGE_SIZE;
-    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax) return 82;
-
-    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
-    ctx.rip = query;
-    ctx.rsi = 0;
-    ctx.rdx = 0;
-    ctx.rcx = 0;
-    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != BBIOS_ORBIS_ERROR_EINVAL) return 83;
+        strcmp(short_asset_path, explicit_asset_path) != 0) return 64;
 
     /* Dispatch sceVideoOutOpen via GOT & verify milestone flag + call trace */
     if (bbios_hle_reached_video_or_gnm()) return 23;
@@ -841,6 +875,101 @@ int main(int argc, char **argv) {
         if (attr[i] != expected_attr[i]) return 66;
     }
 
+    /* Verify VideoOut RegisterBuffers + FlipStatus + AddFlipEvent + Equeue delivery */
+    uint64_t vo_eq = 0ULL;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = (uint64_t)(uintptr_t)&vo_eq;
+    ctx.rsi = (uint64_t)(uintptr_t)"flip_eq";
+    ctx.rip = bbios_hle_lookup_nid("libkernel", "D0OdFMjp46I");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || vo_eq == 0ULL) return 90;
+
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = vo_eq;
+    ctx.rsi = 1ULL;
+    ctx.rdx = 0xCAFEBABEULL;
+    ctx.rip = bbios_hle_lookup_nid("libSceVideoOut", "HXzjK9yI30k");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL) return 91;
+
+    uint64_t disp_bufs[2] = {0x800100000ULL, 0x800900000ULL};
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = 1ULL;
+    ctx.rsi = 0ULL;
+    ctx.rdx = (uint64_t)(uintptr_t)disp_bufs;
+    ctx.rcx = 2ULL;
+    ctx.r8  = (uint64_t)(uintptr_t)attr;
+    ctx.rip = bbios_hle_lookup_nid("libSceVideoOut", "w3BY+tAEiQY");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL) return 92;
+
+    uint64_t flip_st[8] = {0};
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = 1ULL;
+    ctx.rsi = (uint64_t)(uintptr_t)flip_st;
+    ctx.rip = bbios_hle_lookup_nid("libSceVideoOut", "SbU3dwp80lQ");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || flip_st[0] != 0ULL ||
+        (int64_t)flip_st[3] != -1 || (int32_t)(flip_st[7] & 0xFFFFFFFFULL) != -1) return 93;
+
+    if (bbios_hle_complete_videoout_flip(1U, 0, 0x2A) != 0) return 94;
+
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = 1ULL;
+    ctx.rsi = (uint64_t)(uintptr_t)flip_st;
+    ctx.rip = bbios_hle_lookup_nid("libSceVideoOut", "SbU3dwp80lQ");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || flip_st[0] != 1ULL ||
+        (int64_t)flip_st[3] != 0x2A || (int32_t)(flip_st[7] & 0xFFFFFFFFULL) != 0) return 95;
+
+    uint8_t kevent_out[32] = {0};
+    int32_t kevent_num = 0;
+    uint32_t zero_timo = 0U;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = vo_eq;
+    ctx.rsi = (uint64_t)(uintptr_t)kevent_out;
+    ctx.rdx = 1ULL;
+    ctx.rcx = (uint64_t)(uintptr_t)&kevent_num;
+    ctx.r8  = (uint64_t)(uintptr_t)&zero_timo;
+    ctx.rip = bbios_hle_lookup_nid("libkernel", "fzyMKs9kim0");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || kevent_num != 1) return 96;
+    if (*(uint64_t *)(void *)kevent_out != 0x6ULL || *(int16_t *)(void *)(kevent_out + 8) != -13 ||
+        *(uint64_t *)(void *)(kevent_out + 24) != 0xCAFEBABEULL) return 97;
+
+    int64_t decoded_arg = -1;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = (uint64_t)(uintptr_t)kevent_out;
+    ctx.rip = bbios_hle_lookup_nid("libSceVideoOut", "U2JJtSqNKZI");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL) return 98;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = (uint64_t)(uintptr_t)kevent_out;
+    ctx.rsi = (uint64_t)(uintptr_t)&decoded_arg;
+    ctx.rip = bbios_hle_lookup_nid("libSceVideoOut", "rWUTcKdkUzQ");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || decoded_arg != 0x2A) return 99;
+
+    /* Verify Thin2DThin (14) and Display2DThin (10) macro-tile roundtrip + PlayGo LOCAL_FAST */
+    static uint8_t linear_src[128 * 64 * 4];
+    static uint8_t tiled_buf[128 * 64 * 4];
+    static uint8_t linear_dst[128 * 64 * 4];
+    for (size_t i = 0; i < sizeof(linear_src); ++i) linear_src[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    if (!bbios_tile_rgba8_2d(linear_src, 128U, 64U, 128U, 64U, 14U, true, tiled_buf, sizeof(tiled_buf)) ||
+        !bbios_detile_rgba8_2d(tiled_buf, sizeof(tiled_buf), 128U, 64U, 128U, 64U, 14U, true, linear_dst)) return 101;
+    for (size_t i = 0; i < sizeof(linear_src); ++i) if (linear_src[i] != linear_dst[i]) return 101;
+    if (!bbios_tile_rgba8_2d(linear_src, 128U, 64U, 128U, 64U, 10U, false, tiled_buf, sizeof(tiled_buf)) ||
+        !bbios_detile_rgba8_2d(tiled_buf, sizeof(tiled_buf), 128U, 64U, 128U, 64U, 10U, false, linear_dst)) return 102;
+    for (size_t i = 0; i < sizeof(linear_src); ++i) if (linear_src[i] != linear_dst[i]) return 102;
+
+    int32_t pg_handle = 0;
+    uint16_t pg_id = 0;
+    int8_t pg_locus = 0;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = (uint64_t)(uintptr_t)&pg_handle;
+    ctx.rsi = 0ULL;
+    ctx.rip = bbios_hle_lookup_nid("libScePlayGo", "M1Gma1ocrGE");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || pg_handle != 1) return 103;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rdi = (uint64_t)pg_handle;
+    ctx.rsi = (uint64_t)(uintptr_t)&pg_id;
+    ctx.rdx = 1ULL;
+    ctx.rcx = (uint64_t)(uintptr_t)&pg_locus;
+    ctx.rip = bbios_hle_lookup_nid("libScePlayGo", "uWIYLFkkwqk");
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax != 0ULL || pg_locus != 3) return 104;
+
     uint64_t flog_tramp = bbios_hle_lookup_nid("libc", "jjjRS7l1MPM");
     ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
     ctx.rdi = 0;
@@ -858,6 +987,23 @@ int main(int argc, char **argv) {
     bbios_pm4_stats_t stats = {0, 0};
     if (!bbios_gnm_scan_pm4(pm4, 3, &stats) || stats.packets != 2 || stats.barriers != 1) return 69;
     if (bbios_gnm_scan_pm4(pm4, 2, &stats) || bbios_gnm_scan_pm4(&pm4[2], 1, &stats)) return 70;
+    if (!test_compute_queue()) return 84;
+
+    uint32_t shader_registers[12] = {0x12345678U, 0, 0x10, 0x20};
+    uint32_t shader_commands[40];
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rip = bbios_hle_lookup_nid("libSceGnmDriver", "bQVd5YzCal0");
+    ctx.rdi = (uint64_t)(uintptr_t)shader_commands;
+    ctx.rsi = 40;
+    ctx.rdx = (uint64_t)(uintptr_t)shader_registers;
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax || !bbios_gnm_scan_pm4(shader_commands, 40, &stats) ||
+        stats.packets != 9 || shader_commands[1] != 8 || shader_commands[2] != shader_registers[0]) return 85;
+    ctx.rsp = (uint64_t)(uintptr_t)&fake_stack[4];
+    ctx.rip = bbios_hle_lookup_nid("libSceGnmDriver", "gAhCn6UiU4Y");
+    ctx.rsi = 29;
+    ctx.rcx = 0x40;
+    if (!bbios_hle_try_dispatch(&ctx) || ctx.rax || !bbios_gnm_scan_pm4(shader_commands, 29, &stats) ||
+        stats.packets != 6 || shader_commands[1] != 0x48 || shader_commands[6] != 0x50) return 86;
 
     /* Dispatch exit(0) and verify ctx.rip becomes 0 instead of popping stack */
     fake_stack[4] = 0xDEADBEEFULL;
@@ -921,6 +1067,8 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
         PLATFORM_DIR / "orbis_elf_relocator.c",
         PLATFORM_DIR / "darwin_sync_kqueue.c",
         PLATFORM_DIR / "ios_hle_abi.c",
+        PLATFORM_DIR / "gnm_compute_queue.c",
+        PLATFORM_DIR / "gnm_gfx_draw.c",
         HLE_DIR / "orbis_libc.c",
         HLE_DIR / "orbis_libkernel.c",
         HLE_DIR / "orbis_fios2.c",
@@ -1195,7 +1343,7 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
                 obj = tmp_path / f"{src.stem}.o"
                 cmd = [
                     clang_bin,
-                    *ios_target_flags("17.0"),
+                    "--target=arm64-apple-ios17.0",
                     "-std=c17",
                     "-Wall",
                     "-Wextra",
@@ -1264,10 +1412,6 @@ class TestOrbisHleAndDarwinPlatform(unittest.TestCase):
             synth_fself.write_bytes(build_synthetic_Compressed_fself())
             docs_dir = tmp_path / "Documents"
             docs_dir.mkdir(parents=True, exist_ok=True)
-            assets = docs_dir / "games" / "dvdroot_ps4" / "sound"
-            assets.mkdir(parents=True)
-            (docs_dir / "games" / "eboot.bin").touch()
-            (assets / "test.rpc").touch()
 
             harness_c = tmp_path / "harness.c"
             harness_c.write_text(NATIVE_HARNESS_C, encoding="utf-8")

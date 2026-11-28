@@ -71,7 +71,8 @@ def main() -> int:
 
         # Extend minimal string/stdlib declarations needed by src/cpu/* and headless_boot.c
         with (win_inc / "string.h").open("a", encoding="utf-8") as fp:
-            fp.write("\nvoid *memmove(void *dst, const void *src, size_t n);\n")
+            fp.write("\nvoid *memmove(void *dst, const void *src, size_t n);\n"
+                     "int memcmp(const void *lhs, const void *rhs, size_t n);\n")
         with (win_inc / "stdlib.h").open("a", encoding="utf-8") as fp:
             fp.write(
                 "\nchar *getenv(const char *name);\n"
@@ -95,7 +96,7 @@ def main() -> int:
         )
         ucrt_def.write_text(
             UCRTBASE_DEF
-            + "\nputchar\nfputc\nwcslen\nmemmove\ngetenv\nstrtoull\nqsort\n"
+            + "\nputchar\nfputc\nwcslen\nmemmove\nmemcmp\ngetenv\nstrtoull\nqsort\n"
             + "_configure_narrow_argv\n_initialize_narrow_environment\n__p___argc\n__p___argv\n",
             encoding="utf-8",
         )
@@ -127,6 +128,13 @@ def main() -> int:
             all_srcs.append(Path(__file__).with_name("windows_tls.c"))
         if sdk:
             all_srcs.append(Path(__file__).with_name("vulkan_compute.c"))
+            rectlist_spv = BUILD_DIR / "rectlist.spv"
+            rectlist_geom = Path(__file__).with_name("rectlist_replay.geom")
+            glslang = sdk / "Bin" / "glslangValidator.exe"
+            if glslang.is_file() and rectlist_geom.is_file() and not rectlist_spv.is_file():
+                subprocess.run([str(glslang), "-V", "-o", str(rectlist_spv), str(rectlist_geom)], check=True)
+            if rectlist_spv.is_file():
+                os.environ.setdefault("BBIOS_TEST_RECTLIST_SPIRV", str(rectlist_spv))
         print(f"Compiling {len(all_srcs)} C17 translation units | AOT preview={USE_AOT}", flush=True)
         objs: list[str] = []
         for idx, src in enumerate(all_srcs):

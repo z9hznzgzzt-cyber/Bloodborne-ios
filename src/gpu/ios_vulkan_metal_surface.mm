@@ -1,7 +1,12 @@
 #import "bbios/bbios_gpu_metal.h"
 #include "bbios/bbios_guest_boot.h"
+#include "bbios/bbios_hle.h"
+#include "bbios/bbios_live_compute_metal.h"
 #include <cstdio>
+#include <cstdlib>
 #include "bbios/gnm_pm4.h"
+#include "bbios/gnm_compute_queue.h"
+#include "bbios/gnm_gfx_draw.h"
 #import "metalfx_upscaler.h"
 #include "v1986_shader_fixes.h"
 
@@ -122,12 +127,605 @@ std::atomic<uint64_t>   g_submitted_gnm_packets{0};
 std::atomic<uint64_t>   g_gnm_hazard_barriers{0};
 std::atomic<bool>       g_logged_gnm_wait{false};
 
+std::mutex                 g_gfx_mutex;
+NSString                  *g_gfx_documents_dir = nil;
+id<MTLDevice>              g_gfx_device = nil;
+id<MTLCommandQueue>        g_gfx_queue = nil;
+id<MTLRenderPipelineState> g_gfx_fs_pipeline = nil;
+id<MTLRenderPipelineState> g_gfx_present_pipeline = nil;
+id<MTLSamplerState>        g_gfx_sampler = nil;
+id<MTLBuffer>              g_gfx_index_buf = nil;
+id<MTLTexture>             g_gfx_scene_tex = nil;
+id<MTLTexture>             g_gfx_lut_tex = nil;
+id<MTLTexture>             g_gfx_target_tex = nil;
+id<MTLBuffer>              g_gfx_readback_buf = nil;
+uint32_t                   g_gfx_tex_w = 0U;
+uint32_t                   g_gfx_tex_h = 0U;
+uint32_t                   g_gfx_lut_w = 0U;
+bbios_pm4_gfx_state_t      g_gfx_state = {};
+bbios_pm4_compute_state_t  g_gfx_cs_state = {};
+bool                       g_gfx_state_init = false;
+bool                       g_gfx_wait_ready_logged = false;
+bool                       g_gfx_presented_logged = false;
+uint32_t                   g_gfx_completed_draws = 0U;
+
 bool read_gnm_wait_word(void *, bool memory, uint64_t address, uint32_t *value) {
-    if (!memory) return false;
+    if (!memory || !address) return false;
     vm_size_t bytes_read = 0;
     return vm_read_overwrite(mach_task_self(), static_cast<vm_address_t>(address),
                              sizeof(*value), reinterpret_cast<vm_address_t>(value),
                              &bytes_read) == KERN_SUCCESS && bytes_read == sizeof(*value);
+}
+
+bool read_gfx_guest_mem(void *, uint64_t address, void *dst, size_t bytes) {
+    if (!address || !dst || bytes == 0U || address > UINT64_MAX - bytes) return false;
+    vm_size_t copied = 0;
+    return vm_read_overwrite(mach_task_self(), static_cast<vm_address_t>(address),
+                             bytes, reinterpret_cast<vm_address_t>(dst), &copied) == KERN_SUCCESS &&
+           copied == bytes;
+}
+
+bool ensure_gfx_metal_locked() {
+    if (!g_gfx_device) {
+        g_gfx_device = MTLCreateSystemDefaultDevice();
+        if (g_gfx_device) g_gfx_queue = [g_gfx_device newCommandQueue];
+    }
+    if (!g_gfx_device || !g_gfx_queue) return false;
+
+    if (!g_gfx_sampler) {
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeRepeat;
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        g_gfx_sampler = [g_gfx_device newSamplerStateWithDescriptor:sd];
+        BBIOS_MM_RELEASE(sd);
+    }
+    if (!g_gfx_index_buf) {
+        const uint16_t indices[6] = {0U, 1U, 2U, 2U, 1U, 3U};
+        g_gfx_index_buf = [g_gfx_device newBufferWithBytes:indices length:sizeof(indices)
+                                                   options:MTLResourceStorageModeShared];
+    }
+    if (!g_gfx_present_pipeline) {
+        NSString *presentSrc =
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+             "vertex VOut bbios_present_vs(uint vid [[vertex_id]]) {\n"
+             "  const float2 p[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };\n"
+             "  const float2 u[4] = { float2(0,1), float2(1,1), float2(0,0), float2(1,0) };\n"
+             "  VOut o; o.pos = float4(p[vid], 0.0, 1.0); o.uv = u[vid]; return o;\n"
+             "}\n"
+             "fragment float4 bbios_present_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {\n"
+             "  return tex.sample(smp, in.uv);\n"
+             "}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [g_gfx_device newLibraryWithSource:presentSrc options:nil error:&err];
+        id<MTLFunction> vs = [lib newFunctionWithName:@"bbios_present_vs"];
+        id<MTLFunction> fs = [lib newFunctionWithName:@"bbios_present_fs"];
+        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.vertexFunction = vs;
+        pd.fragmentFunction = fs;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (vs && fs) {
+            g_gfx_present_pipeline = [g_gfx_device newRenderPipelineStateWithDescriptor:pd error:&err];
+        }
+        BBIOS_MM_RELEASE(pd);
+        BBIOS_MM_RELEASE(fs);
+        BBIOS_MM_RELEASE(vs);
+        BBIOS_MM_RELEASE(lib);
+    }
+    return g_gfx_sampler && g_gfx_index_buf;
+}
+
+id<MTLRenderPipelineState> ensure_fullscreen_pipeline_locked(uint32_t vs_hash, uint32_t ps_hash) {
+    if (g_gfx_fs_pipeline) return g_gfx_fs_pipeline;
+    if (!g_gfx_documents_dir) return nil;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *gfxDir = [g_gfx_documents_dir stringByAppendingPathComponent:@"DiagnosticoMetal/Graphics"];
+    NSString *vsPath = [gfxDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%08x_0.metal", vs_hash]];
+    NSString *psPath = [gfxDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%08x_0.metal", ps_hash]];
+    if (![fm fileExistsAtPath:vsPath]) {
+        vsPath = [g_gfx_documents_dir stringByAppendingPathComponent:@"DiagnosticoMetal/vertex.metal"];
+    }
+    if (![fm fileExistsAtPath:psPath]) {
+        psPath = [g_gfx_documents_dir stringByAppendingPathComponent:@"DiagnosticoMetal/pixel.metal"];
+    }
+    NSError *err = nil;
+    NSString *vsSrc = [NSString stringWithContentsOfFile:vsPath encoding:NSUTF8StringEncoding error:&err];
+    NSString *psSrc = [NSString stringWithContentsOfFile:psPath encoding:NSUTF8StringEncoding error:&err];
+    if (!vsSrc || !psSrc) {
+        char msg[180];
+        snprintf(msg, sizeof(msg), "Metal GFX | shader ausente em DiagnosticoMetal | VS=%08x PS=%08x", vs_hash, ps_hash);
+        bbios_guest_boot_log(msg);
+        return nil;
+    }
+    id<MTLLibrary> vsLib = [g_gfx_device newLibraryWithSource:vsSrc options:nil error:&err];
+    id<MTLLibrary> psLib = [g_gfx_device newLibraryWithSource:psSrc options:nil error:&err];
+    id<MTLFunction> vsFn = [vsLib newFunctionWithName:@"main0"];
+    id<MTLFunction> psFn = [psLib newFunctionWithName:@"main0"];
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vsFn;
+    pd.fragmentFunction = psFn;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    if (vsFn && psFn) {
+        g_gfx_fs_pipeline = [g_gfx_device newRenderPipelineStateWithDescriptor:pd error:&err];
+    }
+    if (!g_gfx_fs_pipeline) {
+        bbios_guest_boot_log(err ? err.localizedDescription.UTF8String : "Metal GFX | falha ao compilar pipeline");
+    }
+    BBIOS_MM_RELEASE(pd);
+    BBIOS_MM_RELEASE(psFn);
+    BBIOS_MM_RELEASE(vsFn);
+    BBIOS_MM_RELEASE(psLib);
+    BBIOS_MM_RELEASE(vsLib);
+    return g_gfx_fs_pipeline;
+}
+
+bool ensure_gfx_textures_locked(uint32_t width, uint32_t height, uint32_t lut_width) {
+    if (g_gfx_scene_tex && g_gfx_lut_tex && g_gfx_target_tex && g_gfx_readback_buf &&
+        g_gfx_tex_w == width && g_gfx_tex_h == height && g_gfx_lut_w == lut_width) {
+        return true;
+    }
+    BBIOS_MM_RELEASE(g_gfx_scene_tex);
+    BBIOS_MM_RELEASE(g_gfx_lut_tex);
+    BBIOS_MM_RELEASE(g_gfx_target_tex);
+    BBIOS_MM_RELEASE(g_gfx_readback_buf);
+
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:width height:height mipmapped:NO];
+    sd.storageMode = MTLStorageModeShared;
+    sd.usage = MTLTextureUsageShaderRead;
+    g_gfx_scene_tex = [g_gfx_device newTextureWithDescriptor:sd];
+
+    MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                  width:lut_width height:1 mipmapped:NO];
+    ld.textureType = MTLTextureType2DArray;
+    ld.arrayLength = 3;
+    ld.storageMode = MTLStorageModeShared;
+    ld.usage = MTLTextureUsageShaderRead;
+    g_gfx_lut_tex = [g_gfx_device newTextureWithDescriptor:ld];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:width height:height mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    g_gfx_target_tex = [g_gfx_device newTextureWithDescriptor:td];
+
+    g_gfx_readback_buf = [g_gfx_device newBufferWithLength:static_cast<NSUInteger>(width) * height * 4U
+                                                   options:MTLResourceStorageModeShared];
+    if (g_gfx_scene_tex && g_gfx_lut_tex && g_gfx_target_tex && g_gfx_readback_buf) {
+        g_gfx_tex_w = width;
+        g_gfx_tex_h = height;
+        g_gfx_lut_w = lut_width;
+        return true;
+    }
+    return false;
+}
+
+void present_target_on_metal_layer(id<MTLTexture> targetTex, uint32_t width, uint32_t height) {
+    CAMetalLayer *layer = nil;
+    uint32_t target_fps = 30U;
+    {
+        std::lock_guard<std::mutex> lock(g_gpu_mutex);
+        layer = g_gpu.metalLayer;
+        target_fps = (g_gpu.config.target_fps > 0U) ? g_gpu.config.target_fps : 30U;
+    }
+    if (!layer || !g_gfx_present_pipeline || !targetTex) return;
+
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) return;
+        id<MTLCommandBuffer> cmd = [g_gfx_queue commandBuffer];
+        if (!cmd) return;
+
+        if (drawable.texture.width == width && drawable.texture.height == height) {
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            if (blit) {
+                [blit copyFromTexture:targetTex sourceSlice:0 sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(width, height, 1)
+                            toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+            }
+        } else {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = drawable.texture;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+            if (enc) {
+                [enc setRenderPipelineState:g_gfx_present_pipeline];
+                [enc setFragmentTexture:targetTex atIndex:0];
+                [enc setFragmentSamplerState:g_gfx_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                [enc endEncoding];
+            }
+        }
+
+        if (!g_gfx_presented_logged) {
+            [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                if (!g_gfx_presented_logged) {
+                    g_gfx_presented_logged = true;
+                    char line[160];
+                    snprintf(line, sizeof(line), "Metal GFX | quadro apresentado | presentedTime=%.3f",
+                             presented.presentedTime);
+                    bbios_guest_boot_log(line);
+                }
+            }];
+        }
+#if TARGET_OS_IPHONE
+        const CFTimeInterval min_dt = 1.0 / static_cast<CFTimeInterval>(target_fps);
+        [cmd presentDrawable:drawable afterMinimumDuration:min_dt];
+#else
+        (void)target_fps;
+        [cmd presentDrawable:drawable];
+#endif
+        [cmd commit];
+        [cmd waitUntilCompleted];
+    }
+}
+
+bool execute_live_fullscreen_draw_metal(
+    const bbios_gfx_fullscreen_draw_t *draw,
+    const bbios_gnm_flip_request_t    *flip_req
+) {
+    @autoreleasepool {
+        if (!ensure_gfx_metal_locked()) return false;
+        id<MTLRenderPipelineState> pipe = ensure_fullscreen_pipeline_locked(draw->vs_hash, draw->ps_hash);
+        if (!pipe) return false;
+        if (!ensure_gfx_textures_locked(draw->width, draw->height, draw->lut_width)) return false;
+
+        size_t scene_tiled_bytes = bbios_rgba8_2d_tiled_byte_size(
+            draw->scene_pitch, draw->scene_padded_height, draw->scene_tile_mode
+        );
+        size_t lut_tiled_bytes = static_cast<size_t>(draw->lut_pitch) * 8U * 3U * 4U;
+        size_t linear_img_bytes = static_cast<size_t>(draw->width) * draw->height * 4U;
+        size_t linear_lut_bytes = static_cast<size_t>(draw->lut_width) * 3U * 4U;
+        size_t target_tiled_bytes = bbios_rgba8_2d_tiled_byte_size(
+            draw->target_pitch, draw->target_padded_height, draw->target_tile_mode
+        );
+        if (!scene_tiled_bytes || !target_tiled_bytes) return false;
+
+        uint8_t *scene_tiled  = static_cast<uint8_t *>(malloc(scene_tiled_bytes));
+        uint8_t *lut_tiled    = static_cast<uint8_t *>(malloc(lut_tiled_bytes));
+        uint8_t *scene_linear = static_cast<uint8_t *>(malloc(linear_img_bytes));
+        uint8_t *lut_linear   = static_cast<uint8_t *>(malloc(linear_lut_bytes));
+        uint8_t *target_tiled = static_cast<uint8_t *>(malloc(target_tiled_bytes));
+        bool ok = false;
+
+        if (scene_tiled && lut_tiled && scene_linear && lut_linear && target_tiled &&
+            read_gfx_guest_mem(nullptr, draw->scene_address, scene_tiled, scene_tiled_bytes) &&
+            read_gfx_guest_mem(nullptr, draw->lut_address, lut_tiled, lut_tiled_bytes) &&
+            bbios_detile_rgba8_2d(scene_tiled, scene_tiled_bytes, draw->width, draw->height,
+                                  draw->scene_pitch, draw->scene_padded_height, draw->scene_tile_mode,
+                                  !draw->scene_is_bgra, scene_linear) &&
+            bbios_detile_lut_r32_1d_array(lut_tiled, lut_tiled_bytes, draw->lut_width, draw->lut_pitch, lut_linear)) {
+
+            const NSUInteger rowBytes = static_cast<NSUInteger>(draw->width) * 4U;
+            [g_gfx_scene_tex replaceRegion:MTLRegionMake2D(0, 0, draw->width, draw->height)
+                               mipmapLevel:0 withBytes:scene_linear bytesPerRow:rowBytes];
+            const NSUInteger lutSliceBytes = static_cast<NSUInteger>(draw->lut_width) * 4U;
+            for (NSUInteger slice = 0U; slice < 3U; ++slice) {
+                [g_gfx_lut_tex replaceRegion:MTLRegionMake2D(0, 0, draw->lut_width, 1)
+                                 mipmapLevel:0 slice:slice
+                                   withBytes:lut_linear + slice * lutSliceBytes
+                                 bytesPerRow:lutSliceBytes bytesPerImage:lutSliceBytes];
+            }
+
+            id<MTLCommandBuffer> cmd = [g_gfx_queue commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = g_gfx_target_tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+            if (enc) {
+                [enc setRenderPipelineState:pipe];
+                [enc setViewport:MTLViewport{0.0, 0.0, 16384.0, 16384.0, 0.0, 1.0}];
+                [enc setScissorRect:MTLScissorRect{0U, 0U, draw->width, draw->height}];
+                [enc setVertexBytes:draw->push_constants length:sizeof(draw->push_constants) atIndex:0];
+                [enc setFragmentBytes:draw->push_constants length:sizeof(draw->push_constants) atIndex:0];
+                [enc setFragmentTexture:g_gfx_scene_tex atIndex:0];
+                [enc setFragmentTexture:g_gfx_lut_tex atIndex:1];
+                [enc setFragmentSamplerState:g_gfx_sampler atIndex:0];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6U
+                                 indexType:MTLIndexTypeUInt16 indexBuffer:g_gfx_index_buf indexBufferOffset:0U];
+                [enc endEncoding];
+            }
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            if (blit) {
+                [blit copyFromTexture:g_gfx_target_tex sourceSlice:0 sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(draw->width, draw->height, 1)
+                             toBuffer:g_gfx_readback_buf destinationOffset:0
+                   destinationBytesPerRow:rowBytes destinationBytesPerImage:linear_img_bytes];
+                [blit endEncoding];
+            }
+            [cmd commit];
+            [cmd waitUntilCompleted];
+
+            if (cmd.status == MTLCommandBufferStatusCompleted) {
+                const uint8_t *out_bgra = static_cast<const uint8_t *>(g_gfx_readback_buf.contents);
+                /* out_bgra is already BGRA8; if target_is_bgra is true, swap_rb=false preserves BGRA8 */
+                if (bbios_tile_rgba8_2d(out_bgra, draw->width, draw->height,
+                                        draw->target_pitch, draw->target_padded_height,
+                                        draw->target_tile_mode, !draw->target_is_bgra,
+                                        target_tiled, target_tiled_bytes) &&
+                    bbios_hle_gpu_write(draw->target_address, target_tiled, target_tiled_bytes)) {
+                    uint32_t out_nonzero = 0U;
+                    uint32_t varied_px = 0U;
+                    for (size_t px = 0U; px < linear_img_bytes; px += 4U) {
+                        if ((out_bgra[px] | out_bgra[px + 1U] | out_bgra[px + 2U]) != 0U) ++out_nonzero;
+                        if (px > 0U && memcmp(out_bgra + px, out_bgra, 4U) != 0) ++varied_px;
+                    }
+                    ++g_gfx_completed_draws;
+                    if (g_gfx_completed_draws <= 3U || (g_gfx_completed_draws % 60U) == 0U || varied_px > 0U) {
+                        char line[260];
+                        int32_t vo_idx = (flip_req && flip_req->has_flip) ? flip_req->buffer_index : -1;
+                        int64_t vo_arg = (flip_req && flip_req->has_flip) ? flip_req->flip_arg : -1;
+                        snprintf(line, sizeof(line),
+                                 "Metal GFX | draw #%u | flip_buf=%d | flip_arg=0x%llx | out_nonzero=%u | varied_px=%u | bgra0=%u,%u,%u,%u",
+                                 g_gfx_completed_draws, vo_idx, static_cast<unsigned long long>(vo_arg),
+                                 out_nonzero, varied_px, out_bgra[0], out_bgra[1], out_bgra[2], out_bgra[3]);
+                        bbios_guest_boot_log(line);
+                    }
+                    present_target_on_metal_layer(g_gfx_target_tex, draw->width, draw->height);
+                    ok = true;
+                }
+            }
+        }
+
+        free(target_tiled);
+        free(lut_linear);
+        free(scene_linear);
+        free(lut_tiled);
+        free(scene_tiled);
+        return ok;
+    }
+}
+
+int execute_gfx_pm4_words(
+    const uint32_t                 *words,
+    size_t                          count,
+    unsigned                        depth,
+    const bbios_gnm_flip_request_t *flip_req
+) {
+    for (size_t offset = 0U; offset < count;) {
+        uint32_t header = words[offset];
+        uint32_t type   = header >> 30;
+        if (type == 2U) {
+            ++offset;
+            continue;
+        }
+        if (type != 3U) return -1;
+        size_t length = ((header >> 16) & 0x3FFFU) + 2U;
+        if (length > count - offset) return -1;
+        uint32_t opcode = (header >> 8) & 0xFFU;
+
+        switch (opcode) {
+            case 0x10U: case 0x28U: case 0x31U: case 0x58U:
+            case 0x68U: case 0x84U: case 0x86U:
+                break;
+
+            case 0x12U: case 0x26U: case 0x2AU: case 0x2FU:
+            case 0x32U: case 0x69U: case 0x76U: case 0x79U:
+                bbios_pm4_gfx_apply_register_packet(&g_gfx_state, opcode, words + offset, length);
+                if (opcode == 0x76U) {
+                    bbios_pm4_compute_set_registers(&g_gfx_cs_state, words + offset, length);
+                }
+                break;
+
+            case 0x3CU: { /* WAIT_REG_MEM */
+                bbios_pm4_wait_result_t wait = bbios_pm4_poll_wait_reg_mem(
+                    words + offset, length, read_gnm_wait_word, nullptr
+                );
+                if (wait == BBIOS_PM4_WAIT_PENDING) return 0;
+                if (wait != BBIOS_PM4_WAIT_READY) return -1;
+                if (!g_gfx_wait_ready_logged) {
+                    g_gfx_wait_ready_logged = true;
+                    bbios_guest_boot_log("Metal GFX | WAIT_REG_MEM liberado");
+                }
+                break;
+            }
+
+            case 0x3FU: { /* INDIRECT_BUFFER */
+                if (length == 4U && depth < 4U) {
+                    uint64_t ib_addr  = ((static_cast<uint64_t>(words[offset + 2U] & 0xFFFFU)) << 32) |
+                                        (words[offset + 1U] & ~3U);
+                    uint32_t ib_words = words[offset + 3U] & 0xFFFFFU;
+                    if (ib_addr && ib_words && ib_words <= 262144U) {
+                        uint32_t *nested = static_cast<uint32_t *>(malloc(static_cast<size_t>(ib_words) * 4U));
+                        if (!nested) return -1;
+                        int rc = -1;
+                        if (read_gfx_guest_mem(nullptr, ib_addr, nested, static_cast<size_t>(ib_words) * 4U)) {
+                            rc = execute_gfx_pm4_words(nested, ib_words, depth + 1U, flip_req);
+                        }
+                        free(nested);
+                        if (rc <= 0) return rc;
+                    }
+                }
+                break;
+            }
+
+            case 0x15U: { /* DISPATCH_DIRECT on graphics ring */
+                bbios_pm4_dispatch_t disp;
+                if (bbios_pm4_compute_decode_dispatch(&g_gfx_cs_state, words + offset, length, &disp)) {
+                    (void)bbios_gpu_metal_run_compute_dispatch(nullptr, &disp, &g_gfx_cs_state);
+                }
+                break;
+            }
+
+            case 0x50U: { /* DMA_DATA */
+                if (length == 7U) {
+                    uint32_t cmd_w   = words[offset + 1U];
+                    uint32_t dst_sel = (cmd_w >> 20) & 0x3U;
+                    uint32_t sas     = (cmd_w >> 26) & 0x1U;
+                    uint32_t das     = (cmd_w >> 27) & 0x1U;
+                    uint32_t src_sel = (cmd_w >> 29) & 0x3U;
+                    uint64_t src_a   = (static_cast<uint64_t>(words[offset + 3U] & 0xFFFFU) << 32) | words[offset + 2U];
+                    uint64_t dst_a   = (static_cast<uint64_t>(words[offset + 5U] & 0xFFFFU) << 32) | words[offset + 4U];
+                    uint32_t nbytes  = words[offset + 6U] & 0x1FFFFFU;
+                    if (dst_a != 0x3022CULL && das == 0U && (dst_sel == 0U || dst_sel == 3U) &&
+                        nbytes > 0U && nbytes <= 32U * 1024U * 1024U) {
+                        if (src_sel == 2U && (nbytes % 4U) == 0U) {
+                            uint32_t *fill = static_cast<uint32_t *>(malloc(nbytes));
+                            if (fill) {
+                                uint32_t pat = words[offset + 2U];
+                                for (uint32_t i = 0U; i < nbytes / 4U; ++i) fill[i] = pat;
+                                (void)bbios_hle_gpu_write(dst_a, fill, nbytes);
+                                free(fill);
+                            }
+                        } else if (sas == 0U && (src_sel == 0U || src_sel == 3U)) {
+                            uint8_t *tmp = static_cast<uint8_t *>(malloc(nbytes));
+                            if (tmp) {
+                                if (read_gfx_guest_mem(nullptr, src_a, tmp, nbytes)) {
+                                    (void)bbios_hle_gpu_write(dst_a, tmp, nbytes);
+                                }
+                                free(tmp);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+
+            case 0x37U: { /* WRITE_DATA */
+                if (length >= 5U) {
+                    uint32_t dst_sel = (words[offset + 1U] >> 8) & 0xFU;
+                    if (dst_sel == 2U || dst_sel == 5U) {
+                        uint64_t dst = (static_cast<uint64_t>(words[offset + 3U] & 0xFFFFU) << 32) |
+                                       (words[offset + 2U] & ~3U);
+                        size_t dwords = length - 4U;
+                        if (dst && dwords == 1U) (void)bbios_hle_gpu_signal(dst, words[offset + 4U], 4U);
+                        else if (dst && dwords == 2U) {
+                            uint64_t v64 = (static_cast<uint64_t>(words[offset + 5U]) << 32) | words[offset + 4U];
+                            (void)bbios_hle_gpu_signal(dst, v64, 8U);
+                        } else if (dst && dwords > 0U) {
+                            (void)bbios_hle_gpu_write(dst, &words[offset + 4U], dwords * 4U);
+                        }
+                    }
+                }
+                break;
+            }
+
+            case 0x46U: { /* EVENT_WRITE */
+                if (length >= 4U) {
+                    uint32_t ev_type = words[offset + 1U] & 0x3FU;
+                    if (ev_type == 21U || ev_type == 57U) {
+                        uint64_t q_addr = (static_cast<uint64_t>(words[offset + 3U]) << 32) | words[offset + 2U];
+                        uint64_t ready_pair[16];
+                        for (unsigned p = 0U; p < 8U; ++p) {
+                            ready_pair[p * 2U]      = 0x8000000000000001ULL;
+                            ready_pair[p * 2U + 1U] = 0ULL;
+                        }
+                        if (q_addr) (void)bbios_hle_gpu_write(q_addr, ready_pair, sizeof(ready_pair));
+                    }
+                }
+                break;
+            }
+
+            case 0x47U: { /* EVENT_WRITE_EOP */
+                if (length == 6U) {
+                    uint32_t data_cntl = words[offset + 3U];
+                    uint32_t data_sel  = (data_cntl >> 29) & 0x7U;
+                    uint64_t dst       = (static_cast<uint64_t>(data_cntl & 0xFFFFU) << 32) | (words[offset + 2U] & ~3U);
+                    if (dst && data_sel == 1U) (void)bbios_hle_gpu_signal(dst, words[offset + 4U], 4U);
+                    else if (dst && data_sel == 2U) {
+                        uint64_t v64 = (static_cast<uint64_t>(words[offset + 5U]) << 32) | words[offset + 4U];
+                        (void)bbios_hle_gpu_signal(dst, v64, 8U);
+                    }
+                }
+                break;
+            }
+
+            case 0x49U: { /* RELEASE_MEM */
+                if (length == 7U) {
+                    uint32_t data_sel = words[offset + 2U] >> 29;
+                    uint64_t dst      = (static_cast<uint64_t>(words[offset + 4U] & 0xFFFFU) << 32) |
+                                        (words[offset + 3U] & ~3U);
+                    if (dst && data_sel == 1U) (void)bbios_hle_gpu_signal(dst, words[offset + 5U], 4U);
+                    else if (dst && data_sel == 2U) {
+                        uint64_t v64 = (static_cast<uint64_t>(words[offset + 6U]) << 32) | words[offset + 5U];
+                        (void)bbios_hle_gpu_signal(dst, v64, 8U);
+                    }
+                }
+                break;
+            }
+
+            case 0x24U: case 0x25U: case 0x27U: case 0x2CU: case 0x2DU:
+            case 0x30U: case 0x35U: case 0x38U: case 0x9DU: {
+                bbios_gfx_fullscreen_draw_t fs_draw;
+                uint32_t arg1 = length > 1U ? words[offset + 1U] : 0U;
+                uint32_t arg2 = length > 2U ? words[offset + 2U] : 0U;
+                if (bbios_decode_fullscreen_draw(&g_gfx_state, opcode, arg1, arg2,
+                                                 read_gfx_guest_mem, nullptr, &fs_draw)) {
+                    (void)execute_live_fullscreen_draw_metal(&fs_draw, flip_req);
+                }
+                break;
+            }
+
+            default:
+                break;
+        }
+        offset += length;
+    }
+    return 1;
+}
+
+int execute_graphics_submission(
+    uint32_t                        count,
+    const void *const              *dcb_ptrs,
+    const uint32_t                 *dcb_sizes_bytes,
+    const void *const              *ccb_ptrs,
+    const uint32_t                 *ccb_sizes_bytes,
+    const bbios_gnm_flip_request_t *flip_req
+) {
+    (void)ccb_ptrs;
+    (void)ccb_sizes_bytes;
+    bbios_pm4_stats_t stats = {0, 0};
+    if (!bbios_gnm_scan_buffers(count, dcb_ptrs, dcb_sizes_bytes, &stats)) return -1;
+
+    g_submitted_gnm_packets.fetch_add(stats.packets, std::memory_order_relaxed);
+    g_gnm_hazard_barriers.fetch_add(stats.barriers, std::memory_order_relaxed);
+
+    if (!g_logged_gnm_wait.load(std::memory_order_relaxed)) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            if (!dcb_sizes_bytes[i]) continue;
+            const auto *packet = static_cast<const uint32_t *>(dcb_ptrs[i]);
+            const uint32_t header = packet[0];
+            if (header >> 30 == 3U && ((header >> 8) & 0xFFU) == 0x3CU &&
+                !g_logged_gnm_wait.exchange(true, std::memory_order_relaxed)) {
+                const size_t words = ((header >> 16) & 0x3FFFU) + 2U;
+                const auto result = bbios_pm4_poll_wait_reg_mem(packet, words, read_gnm_wait_word, nullptr);
+                char line[160];
+                snprintf(line, sizeof(line), "Submissao PM4 validada | bytes=%u | WAIT_REG_MEM=%s",
+                         dcb_sizes_bytes[i], bbios_pm4_wait_result_name(result));
+                bbios_guest_boot_log(line);
+            }
+            break;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_gfx_mutex);
+    if (!g_gfx_state_init) {
+        bbios_pm4_gfx_reset_state(&g_gfx_state);
+        memset(&g_gfx_cs_state, 0, sizeof(g_gfx_cs_state));
+        g_gfx_state_init = true;
+    }
+    int rc = 1;
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (!dcb_ptrs[i] || dcb_sizes_bytes[i] == 0U) continue;
+        rc = execute_gfx_pm4_words(
+            static_cast<const uint32_t *>(dcb_ptrs[i]),
+            dcb_sizes_bytes[i] / sizeof(uint32_t), 0U, flip_req
+        );
+        if (rc <= 0) break;
+    }
+    return rc;
 }
 
 uint32_t sanitize_promotion_fps(uint32_t requested_fps) noexcept {
@@ -481,7 +1079,39 @@ extern "C" void bbios_gpu_present_frame(void) {
     }
 }
 
+extern "C" void bbios_gpu_start_live_graphics(const char *documents) {
+    if (!documents) return;
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(g_gfx_mutex);
+        BBIOS_MM_RELEASE(g_gfx_documents_dir);
+        g_gfx_documents_dir = [[NSString stringWithUTF8String:documents] copy];
+        BBIOS_MM_RELEASE(g_gfx_fs_pipeline);
+        g_gfx_state_init = false;
+        g_gfx_wait_ready_logged = false;
+        g_gfx_presented_logged = false;
+        g_gfx_completed_draws = 0U;
+        bbios_hle_set_graphics_submit_handler(execute_graphics_submission);
+        bbios_guest_boot_log("Metal GFX | executor ligado ao HLE grafico");
+    }
+}
+
 extern "C" void bbios_gpu_shutdown(void) {
+    {
+        std::lock_guard<std::mutex> gfxLock(g_gfx_mutex);
+        bbios_hle_set_graphics_submit_handler(nullptr);
+        BBIOS_MM_RELEASE(g_gfx_fs_pipeline);
+        BBIOS_MM_RELEASE(g_gfx_present_pipeline);
+        BBIOS_MM_RELEASE(g_gfx_sampler);
+        BBIOS_MM_RELEASE(g_gfx_index_buf);
+        BBIOS_MM_RELEASE(g_gfx_scene_tex);
+        BBIOS_MM_RELEASE(g_gfx_lut_tex);
+        BBIOS_MM_RELEASE(g_gfx_target_tex);
+        BBIOS_MM_RELEASE(g_gfx_readback_buf);
+        BBIOS_MM_RELEASE(g_gfx_queue);
+        BBIOS_MM_RELEASE(g_gfx_device);
+        BBIOS_MM_RELEASE(g_gfx_documents_dir);
+        g_gfx_state_init = false;
+    }
     std::lock_guard<std::mutex> lock(g_gpu_mutex);
     stop_promotion_display_links_locked();
     g_logged_gnm_wait.store(false, std::memory_order_relaxed);

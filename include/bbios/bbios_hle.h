@@ -86,6 +86,10 @@ typedef int  (*bbios_guest_compar_runner_fn_t)(
 );
 
 void                            bbios_hle_init(const char *ios_documents_dir);
+
+/* Write within a live GPU-visible guest mapping. */
+bool bbios_hle_gpu_write(uint64_t address, const void *data, size_t bytes);
+bool bbios_hle_gpu_signal(uint64_t address, uint64_t value, size_t bytes);
 uint64_t                        bbios_hle_register_nid(const char *module_name, const char *nid, const char *debug_name, bbios_hle_thunk_fn_t fn);
 uint64_t                        bbios_hle_lookup_nid(const char *module_name, const char *nid);
 uint64_t                        bbios_hle_resolve_or_stub_nid(const char *module_name, const char *nid);
@@ -98,12 +102,10 @@ const bbios_hle_symbol_t       *bbios_hle_get_symbol_at(size_t index);
 size_t                          bbios_hle_get_unique_called_count(void);
 const bbios_hle_trace_entry_t  *bbios_hle_get_unique_called_at(size_t idx);
 bool                            bbios_hle_reached_video_or_gnm(void);
-void                            bbios_hle_set_boot_logger(void (*logger)(const char *));
 
 const char                     *bbios_hle_get_dvdroot_path(void);
 const char                     *bbios_hle_get_savedata_path(void);
 const char                     *bbios_hle_get_documents_path(void);
-int                             bbios_hle_find_game_root(const char *documents, char *out_path, size_t out_size);
 int                             bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, size_t out_size);
 
 typedef struct bbios_gnm_compute_queue {
@@ -115,6 +117,46 @@ typedef struct bbios_gnm_compute_queue {
 bool bbios_hle_get_compute_queue(uint32_t queue_id, bbios_gnm_compute_queue_t *out_queue);
 typedef void (*bbios_gnm_compute_notify_fn)(uint32_t queue_id, uint32_t next_word);
 void bbios_hle_set_compute_queue_notifier(bbios_gnm_compute_notify_fn notify);
+
+typedef struct bbios_videoout_buffer_info {
+    uint64_t address;
+    uint32_t pixel_format;
+    uint32_t tiling_mode;
+    uint32_t aspect_ratio;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch_in_pixel;
+    uint32_t option;
+    int32_t  group_index;
+} bbios_videoout_buffer_info_t;
+
+typedef struct bbios_gnm_flip_request {
+    bool     has_flip;
+    uint32_t video_handle;
+    int32_t  buffer_index;
+    uint32_t flip_mode;
+    int64_t  flip_arg;
+} bbios_gnm_flip_request_t;
+
+/*
+ * Return values for bbios_gnm_gfx_submit_fn:
+ *   < 0 : invalid command buffer / error
+ *     0 : command buffer validated / queued, wait still pending (do not publish flip yet)
+ *     1 : command buffer and draw work completed synchronously (publish flip & EOP labels)
+ */
+typedef int (*bbios_gnm_gfx_submit_fn)(
+    uint32_t                        count,
+    const void *const              *dcb_ptrs,
+    const uint32_t                 *dcb_sizes_bytes,
+    const void *const              *ccb_ptrs,
+    const uint32_t                 *ccb_sizes_bytes,
+    const bbios_gnm_flip_request_t *flip_req
+);
+
+void bbios_hle_set_graphics_submit_handler(bbios_gnm_gfx_submit_fn handler);
+bool bbios_hle_get_videoout_buffer(int32_t buffer_index, bbios_videoout_buffer_info_t *out_info);
+int  bbios_hle_complete_videoout_flip(uint32_t video_handle, int32_t buffer_index, int64_t flip_arg);
+void bbios_hle_retire_dcb_fences(uint32_t count, const void *const *dcb_ptrs, const uint32_t *dcb_sizes_bytes);
 
 /* Lock-free atomic DualShock 4 / GameController / Touch Overlay bridge callable from Swift */
 void                            bbios_hle_set_pad_state(
@@ -131,6 +173,8 @@ void                            bbios_hle_get_pad_state(bbios_pad_state_t *out_s
 /* Optional hooks for spawning guest threads and invoking guest comparator callbacks (qsort/bsearch) */
 void                            bbios_hle_set_guest_thread_runner(bbios_guest_thread_runner_fn_t runner);
 void                            bbios_hle_set_guest_compar_runner(bbios_guest_compar_runner_fn_t runner);
+void                            bbios_hle_set_boot_logger(void (*logger)(const char *));
+int                             bbios_hle_find_game_root(const char *documents, char *out_path, size_t out_size);
 
 #ifdef __cplusplus
 }

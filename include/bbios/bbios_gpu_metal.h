@@ -92,6 +92,7 @@ int      bbios_gpu_submit_gnm_command_buffers(uint32_t count,
                                               const void *const *ccb_ptrs,
                                               const uint32_t *ccb_sizes_bytes);
 uint64_t bbios_gpu_get_submitted_gnm_packets(void);
+void     bbios_gpu_start_live_graphics(const char *documents);
 
 /* Cross-platform windows-v1.9.8.6 GCN IEEE NaN/Inf sanitization hooks */
 float bbios_gpu_clamp_nan_zero_f32(float value);

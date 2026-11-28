@@ -54,4 +54,3 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: GameController.framework
       - sdk: UIKit.framework
-

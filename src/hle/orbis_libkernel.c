@@ -1,6 +1,7 @@
 #include "orbis_hle_internal.h"
 
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -313,6 +314,39 @@ static int orbis_to_bbios_prot_wx_safe(uint64_t orbis_prot) {
     }
     /* Strictly omit BBIOS_PROT_EXEC for 100% Zero-JIT W^X compliance on iOS */
     return prot;
+}
+
+static bool gpu_writable_range(uint64_t address, size_t bytes) {
+    if (!address || !bytes || address > UINT64_MAX - bytes) return false;
+    for (const bbios_guest_mapping_t *mapping = g_guest_mappings; mapping; mapping = mapping->next) {
+        if (address < mapping->begin || address >= mapping->end) continue;
+        return address + bytes <= mapping->end &&
+            (!mapping->protection ||
+             (mapping->protection & (BBIOS_ORBIS_PROT_CPU_WRITE | BBIOS_ORBIS_PROT_GPU_WRITE)));
+    }
+    return false;
+}
+
+bool bbios_hle_gpu_write(uint64_t address, const void *data, size_t bytes) {
+    if (!data) return false;
+    kern_lock();
+    const bool valid = gpu_writable_range(address, bytes);
+    if (valid) memcpy((void *)(uintptr_t)address, data, bytes);
+    kern_unlock();
+    return valid;
+}
+
+bool bbios_hle_gpu_signal(uint64_t address, uint64_t value, size_t bytes) {
+    if ((bytes != 4 && bytes != 8) || (address & (bytes - 1))) return false;
+    kern_lock();
+    const bool valid = gpu_writable_range(address, bytes);
+    if (valid && bytes == 4) {
+        atomic_store_explicit((_Atomic uint32_t *)(uintptr_t)address, (uint32_t)value, memory_order_release);
+    } else if (valid) {
+        atomic_store_explicit((_Atomic uint64_t *)(uintptr_t)address, value, memory_order_release);
+    }
+    kern_unlock();
+    return valid;
 }
 
 /* Keep the guest flags, including the GPU bits stripped from host permissions. */

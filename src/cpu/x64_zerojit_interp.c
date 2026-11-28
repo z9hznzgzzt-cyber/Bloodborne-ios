@@ -44,6 +44,7 @@ typedef struct bbios_vex_info {
 } bbios_vex_info_t;
 
 static atomic_flag      g_cmpxchg16b_lock = ATOMIC_FLAG_INIT;
+static atomic_flag      g_unaligned_add_lock = ATOMIC_FLAG_INIT;
 static _Atomic uint64_t g_virtual_tsc     = 0x0000000100000000ULL;
 
 static inline int interp_trap(bbios_x64_context_t *ctx, uint32_t reason) {
@@ -278,6 +279,25 @@ static bool tso_store_int(uint64_t addr, uint8_t width_bits, bool seq_cst, uint6
             }
             return true;
     }
+}
+
+static bool tso_fetch_add(uint64_t addr, uint8_t width, uint64_t delta, uint64_t *old) {
+    if (addr < BBIOS_GUEST_NULL_GUARD) return false;
+    if (width == 8U) {
+        *old = atomic_fetch_add_explicit((_Atomic uint8_t *)(uintptr_t)addr, (uint8_t)delta, memory_order_seq_cst);
+    } else if (width == 16U && !(addr & 1U)) {
+        *old = atomic_fetch_add_explicit((_Atomic uint16_t *)(uintptr_t)addr, (uint16_t)delta, memory_order_seq_cst);
+    } else if (width == 32U && !(addr & 3U)) {
+        *old = atomic_fetch_add_explicit((_Atomic uint32_t *)(uintptr_t)addr, (uint32_t)delta, memory_order_seq_cst);
+    } else if (width == 64U && !(addr & 7U)) {
+        *old = atomic_fetch_add_explicit((_Atomic uint64_t *)(uintptr_t)addr, delta, memory_order_seq_cst);
+    } else {
+        while (atomic_flag_test_and_set_explicit(&g_unaligned_add_lock, memory_order_acquire)) {}
+        (void)tso_load_int(addr, width, true, old);
+        (void)tso_store_int(addr, width, true, *old + delta);
+        atomic_flag_clear_explicit(&g_unaligned_add_lock, memory_order_release);
+    }
+    return true;
 }
 
 static bool tso_load_vec(uint64_t addr, size_t byte_len, bbios_vec256_t *out_vec) {
@@ -1447,10 +1467,28 @@ static int interp_step_0f3a(
         return interp_ok(ctx, next_rip);
     }
 
-    /* (V)PEXTRD/Q (16), (V)EXTRACTPS (17), (V)PINSRD/Q (22) */
-    if (op3 == 0x16U || op3 == 0x17U) {
+    /* (V)PEXTRB (14), (V)PEXTRW (15), (V)PEXTRD/Q (16), (V)EXTRACTPS (17) */
+    if (op3 >= 0x14U && op3 <= 0x17U) {
         const bbios_vec256_t *src = &ctx->ymm[m.reg & 15U];
-        if (op3 == 0x16U && rex_w) {
+        if (op3 == 0x14U) {
+            uint64_t val = (uint64_t)src->u8[imm8 & 15U];
+            if (m.is_mem) {
+                if (!tso_store_int(resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32), 8U, false, val)) {
+                    return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
+                }
+            } else {
+                *gpr64_ptr(ctx, m.rm) = val;
+            }
+        } else if (op3 == 0x15U) {
+            uint64_t val = (uint64_t)src->u16[imm8 & 7U];
+            if (m.is_mem) {
+                if (!tso_store_int(resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32), 16U, false, val)) {
+                    return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
+                }
+            } else {
+                *gpr64_ptr(ctx, m.rm) = val;
+            }
+        } else if (op3 == 0x16U && rex_w) {
             uint64_t val = src->u64[imm8 & 1U];
             if (!write_rm_int(ctx, &m, 64U, true, next_rip, seg_fs, addr_size_32, false, val)) {
                 return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
@@ -1464,8 +1502,8 @@ static int interp_step_0f3a(
         return interp_ok(ctx, next_rip);
     }
 
-    /* (V)BLENDPS (0C), (V)BLENDPD (0D), (V)INSERTPS (21), (V)DPPS (40) */
-    if (op3 == 0x0CU || op3 == 0x0DU || op3 == 0x21U || op3 == 0x40U) {
+    /* (V)BLENDPS (0C), (V)BLENDPD (0D), (V)PBLENDW (0E), (V)INSERTPS (21), (V)DPPS (40) */
+    if (op3 == 0x0CU || op3 == 0x0DU || op3 == 0x0EU || op3 == 0x21U || op3 == 0x40U) {
         const bbios_vec256_t lhs = ctx->ymm[vex->is_vex ? vex->vex_vvvv : (m.reg & 15U)];
         bbios_vec256_t *dst = &ctx->ymm[m.reg & 15U];
 
@@ -1507,6 +1545,12 @@ static int interp_step_0f3a(
             for (size_t i = 0U; i < vbytes / 8U; ++i) {
                 out.u64[i] = ((imm8 & (1U << i)) != 0U) ? rhs.u64[i] : lhs.u64[i];
             }
+        } else if (op3 == 0x0EU) { /* PBLENDW */
+            for (size_t b = 0U; b < vbytes / 16U; ++b) {
+                for (size_t i = 0U; i < 8U; ++i) {
+                    out.u16[b * 8U + i] = ((imm8 & (1U << i)) != 0U) ? rhs.u16[b * 8U + i] : lhs.u16[b * 8U + i];
+                }
+            }
         } else { /* DPPS (0x40) */
             size_t blocks = vbytes / 16U;
             for (size_t b = 0U; b < blocks; ++b) {
@@ -1528,8 +1572,8 @@ static int interp_step_0f3a(
         return interp_ok(ctx, next_rip);
     }
 
-    if (op3 == 0x22U) { /* (V)PINSRD / PINSRQ */
-        uint8_t w = rex_w ? 64U : 32U;
+    if (op3 == 0x20U || op3 == 0x22U) { /* (V)PINSRB (20) / (V)PINSRD / PINSRQ (22) */
+        uint8_t w = (op3 == 0x20U) ? (m.is_mem ? 8U : 32U) : (rex_w ? 64U : 32U);
         uint64_t v = 0ULL;
         if (!read_rm_int(ctx, &m, w, true, next_rip, seg_fs, addr_size_32, false, &v)) {
             return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
@@ -1540,7 +1584,9 @@ static int interp_step_0f3a(
             dst->u64[0] = s1->u64[0];
             dst->u64[1] = s1->u64[1];
         }
-        if (rex_w) {
+        if (op3 == 0x20U) {
+            dst->u8[imm8 & 15U] = (uint8_t)v;
+        } else if (rex_w) {
             dst->u64[imm8 & 1U] = v;
         } else {
             dst->u32[imm8 & 3U] = (uint32_t)v;
@@ -2068,29 +2114,8 @@ static int interp_step_0f(
             }
 
             uint64_t addr = resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32);
-            if (addr == 0ULL) {
+            if (!tso_fetch_add(addr, xw, addend, &old_rm)) {
                 return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
-            }
-
-            if (xw == 8U) {
-                old_rm = (uint64_t)atomic_fetch_add_explicit(
-                    (_Atomic uint8_t *)(uintptr_t)addr, (uint8_t)addend, memory_order_seq_cst
-                );
-            } else if (xw == 16U && (addr & 1ULL) == 0ULL) {
-                old_rm = (uint64_t)atomic_fetch_add_explicit(
-                    (_Atomic uint16_t *)(uintptr_t)addr, (uint16_t)addend, memory_order_seq_cst
-                );
-            } else if (xw == 32U && (addr & 3ULL) == 0ULL) {
-                old_rm = (uint64_t)atomic_fetch_add_explicit(
-                    (_Atomic uint32_t *)(uintptr_t)addr, (uint32_t)addend, memory_order_seq_cst
-                );
-            } else if (xw == 64U && (addr & 7ULL) == 0ULL) {
-                old_rm = atomic_fetch_add_explicit(
-                    (_Atomic uint64_t *)(uintptr_t)addr, addend, memory_order_seq_cst
-                );
-            } else {
-                (void)tso_load_int(addr, xw, true, &old_rm);
-                (void)tso_store_int(addr, xw, true, old_rm + addend);
             }
 
             (void)eval_alu_op(0U /* ADD */, old_rm, addend, xw, &ctx->rflags);
@@ -3294,6 +3319,46 @@ static int interp_step_0f(
             return interp_ok(ctx, next_rip);
         }
 
+        case 0xC4U: { /* (V)PINSRW xmm1, r32/m16, imm8 (66 0F C4) */
+            if (!op_size_16) {
+                return interp_trap(ctx, BBIOS_TRAP_UNDECODED_INST);
+            }
+            bbios_modrm_t m;
+            decode_modrm(ctx, code, pos, rex_r, rex_x, rex_b, &m);
+            uint8_t imm8 = code[(*pos)++];
+            uint64_t next_rip = ctx->rip + (*pos);
+            uint64_t src_val = 0ULL;
+            if (m.is_mem) {
+                if (!tso_load_int(resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32), 16U, false, &src_val)) {
+                    return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
+                }
+            } else {
+                src_val = read_gpr(ctx, m.rm, 32U, true);
+            }
+            bbios_vec256_t out = ctx->ymm[vex->is_vex ? vex->vex_vvvv : (m.reg & 15U)];
+            out.u16[imm8 & 7U] = (uint16_t)src_val;
+            bbios_vec256_t *dst = &ctx->ymm[m.reg & 15U];
+            memcpy(dst->u8, out.u8, 16U);
+            vec_clear_upper_if_vex128(dst, vex);
+            return interp_ok(ctx, next_rip);
+        }
+
+        case 0xC5U: { /* (V)PEXTRW r32/r64, xmm2, imm8 (66 0F C5) */
+            if (!op_size_16) {
+                return interp_trap(ctx, BBIOS_TRAP_UNDECODED_INST);
+            }
+            bbios_modrm_t m;
+            decode_modrm(ctx, code, pos, rex_r, rex_x, rex_b, &m);
+            if (m.is_mem) {
+                return interp_trap(ctx, BBIOS_TRAP_UNDECODED_INST);
+            }
+            uint8_t imm8 = code[(*pos)++];
+            uint64_t next_rip = ctx->rip + (*pos);
+            uint16_t wval = ctx->ymm[m.rm & 15U].u16[imm8 & 7U];
+            write_gpr(ctx, m.reg, 32U, true, (uint64_t)wval);
+            return interp_ok(ctx, next_rip);
+        }
+
         case 0x64U: case 0x65U: case 0x66U: /* PCMPGTB / PCMPGTW / PCMPGTD */
         case 0x63U: case 0x67U: case 0x6BU: /* PACKSSWB / PACKUSWB / PACKSSDW */
         case 0xD5U: case 0xE4U: case 0xE5U: case 0xF4U: case 0xF5U: /* PMULLW / PMULHUW / PMULHW / PMULUDQ / PMADDWD */
@@ -4368,13 +4433,20 @@ int bbios_interp_step(bbios_x64_context_t *ctx) {
             }
             uint64_t next_rip = ctx->rip + pos;
             uint64_t val = 0ULL;
-            if (!read_rm_int(ctx, &m, 8U, has_rex, next_rip, seg_fs, addr_size_32, has_lock, &val)) {
+            const bool locked = has_lock && m.is_mem;
+            const uint64_t saved_cf = ctx->rflags & BBIOS_RFLAG_CF;
+            const uint8_t operation = m.subop == 0U ? 0U : 5U;
+            if (locked) {
+                const uint64_t addr = resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32);
+                if (!tso_fetch_add(addr, 8U, m.subop == 0U ? 1ULL : UINT64_MAX, &val)) {
+                    return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
+                }
+            } else if (!read_rm_int(ctx, &m, 8U, has_rex, next_rip, seg_fs, addr_size_32, false, &val)) {
                 return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
             }
-            uint64_t saved_cf = ctx->rflags & BBIOS_RFLAG_CF;
-            uint64_t res = eval_alu_op((m.subop == 0U) ? 0U : 5U, val, 1ULL, 8U, &ctx->rflags);
+            const uint64_t result = eval_alu_op(operation, val, 1ULL, 8U, &ctx->rflags);
             ctx->rflags = (ctx->rflags & ~BBIOS_RFLAG_CF) | saved_cf;
-            if (!write_rm_int(ctx, &m, 8U, has_rex, next_rip, seg_fs, addr_size_32, has_lock, res)) {
+            if (!locked && !write_rm_int(ctx, &m, 8U, has_rex, next_rip, seg_fs, addr_size_32, false, result)) {
                 return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
             }
             return interp_ok(ctx, next_rip);
@@ -4387,13 +4459,20 @@ int bbios_interp_step(bbios_x64_context_t *ctx) {
 
             if (m.subop == 0U || m.subop == 1U) {
                 uint64_t val = 0ULL;
-                if (!read_rm_int(ctx, &m, width, has_rex, next_rip, seg_fs, addr_size_32, has_lock, &val)) {
+                const bool locked = has_lock && m.is_mem;
+                const uint64_t saved_cf = ctx->rflags & BBIOS_RFLAG_CF;
+                const uint8_t operation = m.subop == 0U ? 0U : 5U;
+                if (locked) {
+                    const uint64_t addr = resolve_mem_addr(ctx, &m, next_rip, seg_fs, addr_size_32);
+                    if (!tso_fetch_add(addr, width, m.subop == 0U ? 1ULL : UINT64_MAX, &val)) {
+                        return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
+                    }
+                } else if (!read_rm_int(ctx, &m, width, has_rex, next_rip, seg_fs, addr_size_32, false, &val)) {
                     return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
                 }
-                uint64_t saved_cf = ctx->rflags & BBIOS_RFLAG_CF;
-                uint64_t res = eval_alu_op((m.subop == 0U) ? 0U : 5U, val, 1ULL, width, &ctx->rflags);
+                const uint64_t result = eval_alu_op(operation, val, 1ULL, width, &ctx->rflags);
                 ctx->rflags = (ctx->rflags & ~BBIOS_RFLAG_CF) | saved_cf;
-                if (!write_rm_int(ctx, &m, width, has_rex, next_rip, seg_fs, addr_size_32, has_lock, res)) {
+                if (!locked && !write_rm_int(ctx, &m, width, has_rex, next_rip, seg_fs, addr_size_32, false, result)) {
                     return interp_trap(ctx, BBIOS_TRAP_NULL_MEMORY);
                 }
                 return interp_ok(ctx, next_rip);

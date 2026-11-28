@@ -152,4 +152,3 @@ int bbios_cpu_step_or_run(bbios_x64_context_t *ctx, size_t max_blocks) {
 
     return BBIOS_STEP_OK;
 }
-
