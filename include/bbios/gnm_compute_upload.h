@@ -57,6 +57,26 @@ bool bbios_decode_compute_buffer_fill(
     bbios_compute_buffer_fill_t     *out_fill
 );
 
+typedef struct bbios_compute_scatter_copy {
+    uint32_t shader_hash;
+    uint32_t groups;
+    uint32_t dst_limit_dwords;
+    uint64_t cmd_address;
+    size_t   cmd_bytes;
+    uint64_t src_address;
+    size_t   src_bytes;
+    uint64_t dst_address;
+    size_t   dst_bytes;
+} bbios_compute_scatter_copy_t;
+
+bool bbios_decode_compute_scatter_copy(
+    const bbios_pm4_dispatch_t      *dispatch,
+    const bbios_pm4_compute_state_t *registers,
+    bbios_guest_read_fn              read,
+    void                            *context,
+    bbios_compute_scatter_copy_t    *out_copy
+);
+
 #ifdef __cplusplus
 }
 #endif

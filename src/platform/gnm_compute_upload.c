@@ -202,3 +202,75 @@ bool bbios_decode_compute_buffer_fill(
     memcpy(out_fill->clear_words, clear_words, sizeof(clear_words));
     return true;
 }
+
+static bool decode_vsharp_buffer(const uint32_t *v, uint64_t *out_addr, uint32_t *out_stride, uint32_t *out_count) {
+    uint64_t addr = (((uint64_t)(v[1] & 0xFFFU)) << 32) | v[0];
+    uint32_t stride = (v[1] >> 16) & 0x3FFFU;
+    uint32_t count = v[2];
+    if (!addr || !count) return false;
+    if (stride == 0U) stride = 4U;
+    *out_addr = addr;
+    *out_stride = stride;
+    *out_count = count;
+    return true;
+}
+
+bool bbios_decode_compute_scatter_copy(
+    const bbios_pm4_dispatch_t      *dispatch,
+    const bbios_pm4_compute_state_t *registers,
+    bbios_guest_read_fn              read,
+    void                            *context,
+    bbios_compute_scatter_copy_t    *out_copy
+) {
+    if (!dispatch || !registers || !read || !out_copy ||
+        dispatch->groups[0] == 0U || dispatch->groups[1] != 1U || dispatch->groups[2] != 1U ||
+        dispatch->threads[0] != 64U || dispatch->threads[1] != 1U || dispatch->threads[2] != 1U ||
+        (dispatch->initiator & 1U) == 0U) {
+        return false;
+    }
+    uint32_t shader_hash = 0U;
+    if (!read_shader_hash(read, context, dispatch->program_address, &shader_hash) ||
+        shader_hash != 0xFEFEBF9FU) {
+        return false;
+    }
+
+    const uint32_t *ud = registers->registers + 0x40U;
+    const size_t min_cmd_bytes = (size_t)dispatch->groups[0] * 12U;
+    static const unsigned bases[3] = {1U, 2U, 4U};
+    for (unsigned b = 0U; b < 3U; ++b) {
+        const unsigned base = bases[b];
+        uint64_t a1 = 0, a2 = 0, a3 = 0;
+        uint32_t s1 = 0, s2 = 0, s3 = 0;
+        uint32_t c1 = 0, c2 = 0, c3 = 0;
+        if (!decode_vsharp_buffer(ud + base, &a1, &s1, &c1) ||
+            !decode_vsharp_buffer(ud + base + 4U, &a2, &s2, &c2) ||
+            !decode_vsharp_buffer(ud + base + 8U, &a3, &s3, &c3)) {
+            continue;
+        }
+        size_t b1 = (size_t)c1 * s1;
+        size_t b2 = (size_t)c2 * s2;
+        size_t b3 = (size_t)c3 * s3;
+        if (b1 < min_cmd_bytes || b1 > 32U * 1024U * 1024U ||
+            b2 == 0U || b2 > 32U * 1024U * 1024U ||
+            b3 == 0U || b3 > 32U * 1024U * 1024U) {
+            continue;
+        }
+        uint32_t probe[3] = {0};
+        if (!read(context, a1, probe, sizeof(probe)) ||
+            !read(context, a2, probe, 4U) ||
+            !read(context, a3, probe, 4U)) {
+            continue;
+        }
+        out_copy->shader_hash      = shader_hash;
+        out_copy->groups           = dispatch->groups[0];
+        out_copy->dst_limit_dwords = ud[0];
+        out_copy->cmd_address      = a1;
+        out_copy->cmd_bytes        = b1;
+        out_copy->src_address      = a2;
+        out_copy->src_bytes        = b2;
+        out_copy->dst_address      = a3;
+        out_copy->dst_bytes        = b3;
+        return true;
+    }
+    return false;
+}

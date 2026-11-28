@@ -136,6 +136,55 @@ bool dispatchBufferFill(const bbios_compute_buffer_fill_t &fill) {
     return ok;
 }
 
+bool dispatchScatterCopy(const bbios_compute_scatter_copy_t &copy) {
+    id<MTLComputePipelineState> pipeline = loadPipelineByHash(copy.shader_hash, 0U);
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 64) return false;
+    id<MTLBuffer> cmdBuf = [device newBufferWithLength:copy.cmd_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> srcBuf = [device newBufferWithLength:copy.src_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dstBuf = [device newBufferWithLength:copy.dst_bytes options:MTLResourceStorageModeShared];
+    bool ok = false;
+    if (cmdBuf && srcBuf && dstBuf &&
+        readGuest(nullptr, copy.cmd_address, cmdBuf.contents, copy.cmd_bytes) &&
+        readGuest(nullptr, copy.src_address, srcBuf.contents, copy.src_bytes) &&
+        readGuest(nullptr, copy.dst_address, dstBuf.contents, copy.dst_bytes)) {
+        id<MTLCommandBuffer> commands = [commandQueue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        if (encoder) {
+            uint32_t push[32] = {};
+            push[4] = copy.dst_limit_dwords; /* AuxData.ud_regs0.x */
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBytes:push length:sizeof(push) atIndex:0];
+            [encoder setBuffer:cmdBuf offset:0 atIndex:1];
+            [encoder setBuffer:srcBuf offset:0 atIndex:2];
+            [encoder setBuffer:dstBuf offset:0 atIndex:3];
+            [encoder dispatchThreadgroups:MTLSizeMake(copy.groups, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder endEncoding];
+            [commands commit];
+            [commands waitUntilCompleted];
+            if (commands.status == MTLCommandBufferStatusCompleted) {
+                ok = writeGuest(nullptr, copy.dst_address, dstBuf.contents, copy.dst_bytes);
+                if (ok && loggedBufferFills < 8U) {
+                    ++loggedBufferFills;
+                    char line[180];
+                    snprintf(line, sizeof(line),
+                        "Metal compute | scatter copy=%08x | dst=0x%llx | bytes=%zu | groups=%u",
+                        copy.shader_hash, static_cast<unsigned long long>(copy.dst_address),
+                        copy.dst_bytes, copy.groups);
+                    bbios_guest_boot_log(line);
+                }
+            } else {
+                bbios_guest_boot_log(commands.error.localizedDescription.UTF8String);
+            }
+        }
+    }
+    BBIOS_RELEASE_LOCAL(dstBuf);
+    BBIOS_RELEASE_LOCAL(srcBuf);
+    BBIOS_RELEASE_LOCAL(cmdBuf);
+    if (ok) ++completedDispatches;
+    return ok;
+}
+
 bool dispatchGuest(void *, const bbios_pm4_dispatch_t *dispatch,
                    const bbios_pm4_compute_state_t *state) {
     @autoreleasepool {
@@ -144,6 +193,10 @@ bool dispatchGuest(void *, const bbios_pm4_dispatch_t *dispatch,
             bbios_compute_buffer_fill_t fill;
             if (bbios_decode_compute_buffer_fill(dispatch, state, readGuest, nullptr, &fill)) {
                 return dispatchBufferFill(fill);
+            }
+            bbios_compute_scatter_copy_t copy;
+            if (bbios_decode_compute_scatter_copy(dispatch, state, readGuest, nullptr, &copy)) {
+                return dispatchScatterCopy(copy);
             }
             uint32_t shaderHash = 0U;
             (void)bbios_read_orbshdr_hash(readGuest, nullptr, dispatch->program_address, &shaderHash, nullptr);
@@ -156,11 +209,12 @@ bool dispatchGuest(void *, const bbios_pm4_dispatch_t *dispatch,
             }
             if (!alreadyLogged && loggedUnsupportedCount < 16U) {
                 loggedUnsupportedHashes[loggedUnsupportedCount++] = shaderHash;
-                char line[180];
+                const uint32_t *ud = state->registers + 0x40U;
+                char line[260];
                 snprintf(line, sizeof(line),
-                    "Metal compute | shader sem suporte=%08x | groups=%u,%u,%u | threads=%u,%u,%u | init=0x%x",
+                    "Metal compute | shader sem suporte=%08x | groups=%u,%u,%u | ud0..7=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
                     shaderHash, dispatch->groups[0], dispatch->groups[1], dispatch->groups[2],
-                    dispatch->threads[0], dispatch->threads[1], dispatch->threads[2], dispatch->initiator);
+                    ud[0], ud[1], ud[2], ud[3], ud[4], ud[5], ud[6], ud[7]);
                 bbios_guest_boot_log(line);
             }
             return false;

@@ -11,6 +11,7 @@ COMPUTE_SHADERS = [
     (0xE2C27F0C, range(7)),
     (0x8B355B5A, range(1)),
     (0xA224D59E, range(1)),
+    (0xFEFEBF9F, range(1)),
 ]
 
 GRAPHICS_SHADERS = [
