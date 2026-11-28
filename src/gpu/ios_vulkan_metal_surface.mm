@@ -17,13 +17,6 @@
 #include <TargetConditionals.h>
 #include <mach/mach.h>
 
-#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
-#import <QuartzCore/CAMetalDisplayLink.h>
-#define BBIOS_HAS_METAL_DISPLAY_LINK 1
-#else
-#define BBIOS_HAS_METAL_DISPLAY_LINK 0
-#endif
-
 #if defined(BBIOS_HAS_VULKAN_HEADERS)
 #ifndef VK_USE_PLATFORM_METAL_EXT
 #define VK_USE_PLATFORM_METAL_EXT 1
@@ -82,22 +75,11 @@ typedef VkResult (*PFN_vkCreateMetalSurfaceEXT)(VkInstance                      
  *   - 30 FPS Quality: 4 refreshes / frame (33.333 ms)
  */
 @interface BBIosProMotionPacer : NSObject
-#if BBIOS_HAS_METAL_DISPLAY_LINK
-<CAMetalDisplayLinkDelegate>
-#endif
 @property (nonatomic, assign) uint32_t targetFPS;
 - (void)onLegacyDisplayLinkTick:(CADisplayLink *)sender;
 @end
 
 @implementation BBIosProMotionPacer
-
-#if BBIOS_HAS_METAL_DISPLAY_LINK
-- (void)metalDisplayLink:(CAMetalDisplayLink *)link
-             needsUpdate:(CAMetalDisplayLinkUpdate *)update API_AVAILABLE(ios(17.0), macos(14.0)) {
-    (void)link;
-    (void)update;
-}
-#endif
 
 - (void)onLegacyDisplayLinkTick:(CADisplayLink *)sender {
     (void)sender;
@@ -113,9 +95,6 @@ struct BBIosGpuRuntimeState {
     id<MTLCommandQueue>                 presentQueue        = nil;
     BBIosProMotionPacer                *pacerDelegate       = nil;
     CADisplayLink                      *caDisplayLink       = nil;
-#if BBIOS_HAS_METAL_DISPLAY_LINK
-    CAMetalDisplayLink                 *metalDisplayLink    = nil;
-#endif
     void                               *moltenvkDylibHandle = nullptr;
     bbios_gpu_config_t                  config              = {};
     bbios::gpu::MetalFXTemporalUpscaler metalfxUpscaler;
@@ -148,6 +127,10 @@ bool                       g_gfx_state_init = false;
 bool                       g_gfx_wait_ready_logged = false;
 bool                       g_gfx_presented_logged = false;
 uint32_t                   g_gfx_completed_draws = 0U;
+struct NonFsDrawSig { uint32_t vs, ps; uint64_t cb; uint32_t info; };
+NonFsDrawSig               g_gfx_logged_non_fs[32] = {};
+unsigned                   g_gfx_logged_non_fs_count = 0U;
+bool                       g_gfx_logged_unhandled_op[256] = {};
 
 bool read_gnm_wait_word(void *, bool memory, uint64_t address, uint32_t *value) {
     if (!memory || !address) return false;
@@ -696,11 +679,44 @@ int execute_gfx_pm4_words(
                 if (bbios_decode_fullscreen_draw(&g_gfx_state, opcode, arg1, arg2,
                                                  read_gfx_guest_mem, nullptr, &fs_draw)) {
                     (void)execute_live_fullscreen_draw_metal(&fs_draw, flip_req);
+                } else {
+                    const uint32_t *sh  = g_gfx_state.shader_registers;
+                    const uint32_t *ctx = g_gfx_state.context_registers;
+                    uint64_t vs_a = (static_cast<uint64_t>(sh[0x49] & 0xFFU) << 32 | sh[0x48]) << 8;
+                    uint64_t ps_a = (static_cast<uint64_t>(sh[0x09] & 0xFFU) << 32 | sh[0x08]) << 8;
+                    uint32_t vs_h = 0U, ps_h = 0U;
+                    (void)bbios_read_orbshdr_hash(read_gfx_guest_mem, nullptr, vs_a, &vs_h, nullptr);
+                    (void)bbios_read_orbshdr_hash(read_gfx_guest_mem, nullptr, ps_a, &ps_h, nullptr);
+                    const uint32_t *cb = ctx + 0x318U;
+                    uint64_t cb_addr = static_cast<uint64_t>(cb[0]) << 8;
+                    bool seen = false;
+                    for (unsigned s = 0U; s < g_gfx_logged_non_fs_count; ++s) {
+                        if (g_gfx_logged_non_fs[s].vs == vs_h && g_gfx_logged_non_fs[s].ps == ps_h &&
+                            g_gfx_logged_non_fs[s].cb == cb_addr && g_gfx_logged_non_fs[s].info == cb[4]) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen && g_gfx_logged_non_fs_count < 32U) {
+                        g_gfx_logged_non_fs[g_gfx_logged_non_fs_count++] = {vs_h, ps_h, cb_addr, cb[4]};
+                        char line[240];
+                        snprintf(line, sizeof(line),
+                                 "Metal GFX | draw nao-fullscreen | op=0x%02x VS=%08x PS=%08x CB0=0x%llx pitch=0x%x db=0x%x",
+                                 opcode, vs_h, ps_h, static_cast<unsigned long long>(cb_addr), cb[1], ctx[0x010U]);
+                        bbios_guest_boot_log(line);
+                    }
                 }
                 break;
             }
 
             default:
+                if (opcode < 256U && !g_gfx_logged_unhandled_op[opcode]) {
+                    g_gfx_logged_unhandled_op[opcode] = true;
+                    char line[120];
+                    snprintf(line, sizeof(line), "Metal GFX | opcode PM4 sem suporte | op=0x%02x len=%zu",
+                             opcode, length);
+                    bbios_guest_boot_log(line);
+                }
                 break;
         }
         offset += length;
@@ -801,15 +817,6 @@ void configure_moltenvk_env_for_bloodborne_v1986(const bbios_gpu_config_t *cfg) 
 }
 
 void stop_promotion_display_links_locked() {
-#if BBIOS_HAS_METAL_DISPLAY_LINK
-    if (@available(iOS 17.0, macOS 14.0, *)) {
-        if (g_gpu.metalDisplayLink) {
-            g_gpu.metalDisplayLink.paused = YES;
-            [g_gpu.metalDisplayLink removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-            BBIOS_MM_RELEASE(g_gpu.metalDisplayLink);
-        }
-    }
-#endif
     if (g_gpu.caDisplayLink) {
         [g_gpu.caDisplayLink invalidate];
         g_gpu.caDisplayLink = nil;
@@ -1109,6 +1116,8 @@ extern "C" void bbios_gpu_start_live_graphics(const char *documents) {
         g_gfx_wait_ready_logged = false;
         g_gfx_presented_logged = false;
         g_gfx_completed_draws = 0U;
+        g_gfx_logged_non_fs_count = 0U;
+        memset(g_gfx_logged_unhandled_op, 0, sizeof(g_gfx_logged_unhandled_op));
         bbios_hle_set_graphics_submit_handler(execute_graphics_submission);
         bbios_guest_boot_log("Metal GFX | executor ligado ao HLE grafico");
     }

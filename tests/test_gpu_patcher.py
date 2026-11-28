@@ -300,9 +300,9 @@ class TestIosGpuBackendConsistency(unittest.TestCase):
         self.assertIn("scaler_.reset", self.metalfx_mm_text)
         self.assertIn("scaler_.depthReversed", self.metalfx_mm_text)
 
-        # ProMotion 120Hz triple buffering + CAMetalDisplayLink + dynamic VK_EXT_metal_surface
+        # ProMotion 120Hz triple buffering + CADisplayLink + dynamic VK_EXT_metal_surface
         self.assertIn("maximumDrawableCount    = 3", self.surface_mm_text)
-        self.assertIn("CAMetalDisplayLink", self.surface_mm_text)
+        self.assertIn("CADisplayLink", self.surface_mm_text)
         self.assertIn("CAFrameRateRangeMake", self.surface_mm_text)
         self.assertIn("preferredFramesPerSecond", self.surface_mm_text)
         self.assertIn("vkGetInstanceProcAddr", self.surface_mm_text)

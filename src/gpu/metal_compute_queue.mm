@@ -3,6 +3,7 @@
 #include "bbios/bbios_guest_boot.h"
 #include "bbios/bbios_hle.h"
 #include "bbios/gnm_compute_upload.h"
+#include "bbios/gnm_gfx_draw.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -35,6 +36,8 @@ NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines = nil;
 NSString *shaderDirectory = nil;
 unsigned completedDispatches = 0;
 unsigned loggedBufferFills = 0;
+uint32_t loggedUnsupportedHashes[16] = {};
+unsigned loggedUnsupportedCount = 0;
 
 bool readGuest(void *, uint64_t address, void *destination, size_t bytes) {
     vm_size_t copied = 0;
@@ -142,10 +145,23 @@ bool dispatchGuest(void *, const bbios_pm4_dispatch_t *dispatch,
             if (bbios_decode_compute_buffer_fill(dispatch, state, readGuest, nullptr, &fill)) {
                 return dispatchBufferFill(fill);
             }
-            static bool logged_unsupported = false;
-            if (!logged_unsupported) {
-                logged_unsupported = true;
-                bbios_guest_boot_log("Metal compute | descritor ou shader ainda sem suporte");
+            uint32_t shaderHash = 0U;
+            (void)bbios_read_orbshdr_hash(readGuest, nullptr, dispatch->program_address, &shaderHash, nullptr);
+            bool alreadyLogged = false;
+            for (unsigned i = 0; i < loggedUnsupportedCount; ++i) {
+                if (loggedUnsupportedHashes[i] == shaderHash) {
+                    alreadyLogged = true;
+                    break;
+                }
+            }
+            if (!alreadyLogged && loggedUnsupportedCount < 16U) {
+                loggedUnsupportedHashes[loggedUnsupportedCount++] = shaderHash;
+                char line[180];
+                snprintf(line, sizeof(line),
+                    "Metal compute | shader sem suporte=%08x | groups=%u,%u,%u | threads=%u,%u,%u | init=0x%x",
+                    shaderHash, dispatch->groups[0], dispatch->groups[1], dispatch->groups[2],
+                    dispatch->threads[0], dispatch->threads[1], dispatch->threads[2], dispatch->initiator);
+                bbios_guest_boot_log(line);
             }
             return false;
         }
@@ -280,6 +296,7 @@ extern "C" void bbios_gpu_start_live_compute(const char *documents) {
             [pipelines removeAllObjects];
             completedDispatches = 0;
             loggedBufferFills = 0;
+            loggedUnsupportedCount = 0;
             bbios_hle_set_compute_queue_notifier(consumeQueue);
             bbios_guest_boot_log("Metal compute | executor ligado a fila GNM");
         }
