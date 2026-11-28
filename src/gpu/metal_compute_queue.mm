@@ -142,7 +142,11 @@ bool dispatchGuest(void *, const bbios_pm4_dispatch_t *dispatch,
             if (bbios_decode_compute_buffer_fill(dispatch, state, readGuest, nullptr, &fill)) {
                 return dispatchBufferFill(fill);
             }
-            bbios_guest_boot_log("Metal compute | descritor ou shader ainda sem suporte");
+            static bool logged_unsupported = false;
+            if (!logged_unsupported) {
+                logged_unsupported = true;
+                bbios_guest_boot_log("Metal compute | descritor ou shader ainda sem suporte");
+            }
             return false;
         }
         id<MTLComputePipelineState> pipeline = loadPipelineByHash(upload.shader_hash, upload.variant);

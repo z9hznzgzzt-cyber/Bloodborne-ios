@@ -374,11 +374,15 @@ void present_target_on_metal_layer(id<MTLTexture> targetTex, uint32_t width, uin
             [cmd commit];
             [cmd waitUntilScheduled];
         } @catch (NSException *ex) {
-            char err_msg[240];
-            snprintf(err_msg, sizeof(err_msg), "Metal GFX | excecao na apresentacao: %s | %s",
-                     ex.name ? ex.name.UTF8String : "?",
-                     ex.reason ? ex.reason.UTF8String : "?");
-            bbios_guest_boot_log(err_msg);
+            static bool logged_ex = false;
+            if (!logged_ex) {
+                logged_ex = true;
+                char err_msg[240];
+                snprintf(err_msg, sizeof(err_msg), "Metal GFX | excecao na apresentacao: %s | %s",
+                         ex.name ? ex.name.UTF8String : "?",
+                         ex.reason ? ex.reason.UTF8String : "?");
+                bbios_guest_boot_log(err_msg);
+            }
         }
     }
 }
@@ -827,19 +831,6 @@ void configure_promotion_pacing_locked(uint32_t raw_target_fps) {
     g_gpu.pacerDelegate        = pacer;
 
     const float fps_f = static_cast<float>(paced_fps);
-
-#if BBIOS_HAS_METAL_DISPLAY_LINK
-    if (@available(iOS 17.0, macOS 14.0, *)) {
-        CAMetalDisplayLink *mdl         = [[CAMetalDisplayLink alloc] initWithMetalLayer:g_gpu.metalLayer];
-        mdl.delegate                    = pacer;
-        mdl.preferredFrameRateRange     = CAFrameRateRangeMake(fps_f, fps_f, fps_f);
-        mdl.preferredFrameLatency       = 2.0f; /* Optimal triple-buffered 40Hz/60Hz pacing */
-        mdl.paused                      = YES;  /* Pacing metadata active; MoltenVK drives presentation */
-        [mdl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-        g_gpu.metalDisplayLink = mdl;
-        return;
-    }
-#endif
 
     CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:pacer
                                                     selector:@selector(onLegacyDisplayLinkTick:)];
