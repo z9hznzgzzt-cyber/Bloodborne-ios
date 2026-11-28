@@ -226,7 +226,6 @@ struct BloodborneApp: App {
     @State private var selectedPreset: HunterGraphicsPreset = .airLow30
     @State private var enableMetalFX = false
     @State private var showTelemetryPill = false
-    @State private var showMetalReplay = false
     @StateObject private var inputManager = HunterInputManager()
     @StateObject private var telemetryMonitor = RuntimeTelemetryMonitor()
 
@@ -259,9 +258,6 @@ struct BloodborneApp: App {
                 }
             } else {
                 launcherView
-                    .fullScreenCover(isPresented: $showMetalReplay) {
-                        MetalDrawReplayView()
-                    }
             }
         }
     }
@@ -302,46 +298,12 @@ struct BloodborneApp: App {
     private var launcherView: some View {
         NavigationStack {
             List {
-                Section("Validação Metal") {
-                    Button("Testar desenho no Metal") {
-                        showMetalReplay = true
-                    }
-                    Text("Reproduz a captura do Windows. Copie a pasta DiagnosticoMetal para os documentos do app.")
-                        .font(.caption)
-                }
-                Section("Execução Nativa ARM64 (Zero-JIT)") {
+                Section {
                     ZeroJITBadgeView()
-                }
-
-                Section("Diagnóstico — iPhone Air / Apple Silicon (Base v1.9.8.6)") {
-                    LabeledContent("Perfil de Memória", value: diagnostics.memoryTier.rawValue)
-                    LabeledContent("RAM Física", value: String(format: "%.1f GB", diagnostics.physicalRAMGB))
-                    LabeledContent("Orçamento Jetsam Seguro", value: String(format: "%.2f GB", diagnostics.availableJetsamGB))
-                    LabeledContent(
-                        "Pools Orbis (Direct + Flex)",
-                        value: String(format: "%.2f GB + %.2f GB", diagnostics.directPoolTargetGB, diagnostics.flexiblePoolTargetGB)
-                    )
-                    LabeledContent(
-                        "Increased Memory Limit",
-                        value: diagnostics.hasIncreasedMemoryEntitlement ? "Ativo (Sideload OK)" : "Ausente (Risco Jetsam)"
-                    )
-                    LabeledContent(
-                        "Modo CPU (x86_64 -> ARM64)",
-                        value: "100% AOT Estático — Sem JIT"
-                    )
-                    LabeledContent(
-                        "Entrada Ativa",
-                        value: inputManager.connectedControllerName ?? "Dual Analog Touch Overlay"
-                    )
-                }
-
-                Section("Arquivos do Jogo (CUSA03173 v1.09)") {
-                    Text("Em Arquivos › No Meu iPhone › Bloodborne iOS, copie a pasta games inteira. Deixe eboot.bin e sce_sys dentro dela e preserve as demais pastas do jogo.")
-                        .font(.caption)
                     switch diagnostics.dumpState {
                     case .ready(let sizeMB, let containerFormat):
                         Label(
-                            String(format: "Pasta %@ reconhecida · eboot.bin %@ (%.1f MB)",
+                            String(format: "Pasta %@ pronta · eboot.bin %@ (%.1f MB)",
                                    diagnostics.gameFolderName, containerFormat, sizeMB),
                             systemImage: "checkmark.seal.fill"
                         )
@@ -356,7 +318,7 @@ struct BloodborneApp: App {
                         VStack(alignment: .leading, spacing: 6) {
                             Label("Dump não encontrado", systemImage: "folder.badge.questionmark")
                                 .foregroundColor(.orange)
-                            Text("Falta no local esperado:\n\(path)")
+                            Text("Copie a pasta games inteira (com eboot.bin e sce_sys) para:\n\(path)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -367,6 +329,34 @@ struct BloodborneApp: App {
                         Label("Formato binário inválido em eboot.bin", systemImage: "exclamationmark.triangle.fill")
                             .foregroundColor(.red)
                     }
+
+                    Button {
+                        bootError = nil
+                        isBootingGame = true
+                    } label: {
+                        Label("Iniciar Bloodborne", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                            .font(.headline)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canStartGuest)
+
+                    Button("Atualizar Verificação de Arquivos") {
+                        diagnostics = GameDumpValidator.inspectEnvironment()
+                    }
+
+                    if let bootError {
+                        Text(bootError)
+                            .foregroundStyle(.red)
+                    }
+
+                    let log = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("Diagnostico.log")
+                    if FileManager.default.fileExists(atPath: log.path) {
+                        ShareLink("Compartilhar Diagnostico.log", item: log)
+                    }
+                } header: {
+                    Text("Bloodborne (CUSA03173 v1.09)")
                 }
 
                 Section("Gráficos — iPhone Air (2736×1260 ProMotion 120Hz)") {
@@ -397,27 +387,24 @@ struct BloodborneApp: App {
                     }
                 }
 
-                Section {
-                    Button("Atualizar Verificação de Arquivos") {
-                        diagnostics = GameDumpValidator.inspectEnvironment()
-                    }
-                    Button("Iniciar Runtime Bloodborne iOS (Zero-JIT AOT)") {
-                        bootError = nil
-                        isBootingGame = true
-                    }
-                    .disabled(!canStartGuest)
-                    if let bootError {
-                        Text(bootError)
-                            .foregroundStyle(.red)
-                    }
-                    let log = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                        .appendingPathComponent("Diagnostico.log")
-                    if FileManager.default.fileExists(atPath: log.path) {
-                        ShareLink("Compartilhar diagnóstico", item: log)
-                    }
+                Section("Sistema") {
+                    LabeledContent("Dispositivo", value: diagnostics.memoryTier.rawValue)
+                    LabeledContent("RAM / Jetsam", value: String(format: "%.1f GB / %.2f GB", diagnostics.physicalRAMGB, diagnostics.availableJetsamGB))
+                    LabeledContent(
+                        "Pools Orbis (Direct + Flex)",
+                        value: String(format: "%.2f GB + %.2f GB", diagnostics.directPoolTargetGB, diagnostics.flexiblePoolTargetGB)
+                    )
+                    LabeledContent(
+                        "Increased Memory Limit",
+                        value: diagnostics.hasIncreasedMemoryEntitlement ? "Ativo" : "Ausente (Risco Jetsam)"
+                    )
+                    LabeledContent(
+                        "Entrada Ativa",
+                        value: inputManager.connectedControllerName ?? "Dual Analog Touch Overlay"
+                    )
                 }
             }
-            .navigationTitle("Bloodborne iOS Port")
+            .navigationTitle("Bloodborne iOS")
         }
     }
 }
