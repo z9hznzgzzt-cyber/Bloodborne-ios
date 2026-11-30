@@ -3497,38 +3497,33 @@ int bbios_interp_step(bbios_x64_context_t *ctx) {
     bool    has_rex      = false;
     uint8_t rex          = 0U;
 
-    /* 1. Decode legacy & REX prefixes */
+    /* 1. Decode legacy & REX prefixes via O(1) lookup table */
+    static const uint8_t k_prefix_kind[256] = {
+        [0x26] = 1, [0x2E] = 1, [0x36] = 1, [0x3E] = 1, [0x65] = 1,
+        [0x64] = 2, [0x66] = 3, [0x67] = 4, [0xF0] = 5, [0xF2] = 6, [0xF3] = 6,
+        [0x40] = 7, [0x41] = 7, [0x42] = 7, [0x43] = 7,
+        [0x44] = 7, [0x45] = 7, [0x46] = 7, [0x47] = 7,
+        [0x48] = 7, [0x49] = 7, [0x4A] = 7, [0x4B] = 7,
+        [0x4C] = 7, [0x4D] = 7, [0x4E] = 7, [0x4F] = 7,
+    };
     while (pos < 14U) {
-        uint8_t b = code[pos];
-        if (b == 0x66U) {
-            op_size_16 = true;
-            has_rex = false;
-            pos++;
-        } else if (b == 0x67U) {
-            addr_size_32 = true;
-            has_rex = false;
-            pos++;
-        } else if (b == 0x64U) {
-            seg_fs = true;
-            has_rex = false;
-            pos++;
-        } else if (b == 0x65U || b == 0x26U || b == 0x2EU || b == 0x36U || b == 0x3EU) {
-            has_rex = false;
-            pos++;
-        } else if (b == 0xF0U) {
-            has_lock = true;
-            has_rex = false;
-            pos++;
-        } else if (b == 0xF2U || b == 0xF3U) {
-            sse_rep = b;
-            has_rex = false;
-            pos++;
-        } else if (b >= 0x40U && b <= 0x4FU) {
+        const uint8_t b = code[pos];
+        const uint8_t kind = k_prefix_kind[b];
+        if (!kind) break;
+        pos++;
+        if (kind == 7U) {
             has_rex = true;
             rex = b;
-            pos++;
-        } else {
-            break;
+            continue;
+        }
+        has_rex = false;
+        switch (kind) {
+            case 2U: seg_fs = true; break;
+            case 3U: op_size_16 = true; break;
+            case 4U: addr_size_32 = true; break;
+            case 5U: has_lock = true; break;
+            case 6U: sse_rep = b; break;
+            default: break;
         }
     }
 
