@@ -635,6 +635,15 @@ static int stat_host_path(const char *host_path, bbios_orbis_stat_t *out_sb) {
 #endif
 }
 
+static bool path_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    const size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        if (strncmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
 uint64_t bbios_thunk_sceKernelOpen(
     uint64_t path_ptr, uint64_t orbis_flags, uint64_t mode,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
@@ -703,7 +712,12 @@ uint64_t bbios_thunk_sceKernelOpen(
     }
     {
         static unsigned logged_ok_open = 0U;
-        if (logged_ok_open < 24U) {
+        const bool is_interesting = path_contains(guest_path, ".gfx") ||
+                                    path_contains(guest_path, "menu") ||
+                                    path_contains(guest_path, "param") ||
+                                    path_contains(guest_path, "movie") ||
+                                    path_contains(guest_path, "font");
+        if (logged_ok_open < 48U || (is_interesting && logged_ok_open < 96U)) {
             ++logged_ok_open;
             char msg[280];
             snprintf(msg, sizeof(msg), "HLE | sceKernelOpen | OK | guest=%s", guest_path);

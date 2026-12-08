@@ -238,7 +238,11 @@ int bbios_hle_translate_orbis_path(const char *orbis_path, char *out_host_path, 
         while (*component == '/' || *component == '\\') component++;
         if (strncmp(component, "dvdroot_ps4", 11) == 0 &&
             (component[11] == '/' || component[11] == '\\' || component[11] == '\0')) {
-            return join_normalized_path(g_asset_root, component + 11, out_host_path, out_size);
+            int r = join_normalized_path(g_asset_root, component + 11, out_host_path, out_size);
+            if (r == 0 && !host_path_type(out_host_path)) {
+                resolve_case_insensitive_posix(g_asset_root, out_host_path, out_size);
+            }
+            return r;
         }
         return join_app_path(relative, out_host_path, out_size);
     }

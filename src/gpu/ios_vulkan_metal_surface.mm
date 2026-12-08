@@ -131,6 +131,27 @@ struct NonFsDrawSig { uint32_t vs, ps; uint64_t cb; uint32_t info; };
 NonFsDrawSig               g_gfx_logged_non_fs[32] = {};
 unsigned                   g_gfx_logged_non_fs_count = 0U;
 bool                       g_gfx_logged_unhandled_op[256] = {};
+uint64_t                   g_gfx_last_frame_hash = 0ULL;
+bool                       g_gfx_last_frame_valid = false;
+uint32_t                   g_gfx_last_out_nonzero = 0U;
+uint32_t                   g_gfx_last_varied_px = 0U;
+uint8_t                    g_gfx_last_bgra0[4] = {};
+
+static uint64_t fnv1a_hash_u64(const void *data, size_t bytes, uint64_t seed) {
+    const uint64_t *w = static_cast<const uint64_t *>(data);
+    size_t nwords = bytes / 8U;
+    uint64_t h = seed;
+    for (size_t i = 0U; i < nwords; ++i) {
+        h ^= w[i];
+        h *= 1099511628211ULL;
+    }
+    const uint8_t *tail = static_cast<const uint8_t *>(data) + nwords * 8U;
+    for (size_t i = nwords * 8U; i < bytes; ++i) {
+        h ^= tail[i - nwords * 8U];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 bool read_gnm_wait_word(void *, bool memory, uint64_t address, uint32_t *value) {
     if (!memory || !address) return false;
@@ -400,11 +421,35 @@ bool execute_live_fullscreen_draw_metal(
 
         if (scene_tiled && lut_tiled && scene_linear && lut_linear && target_tiled &&
             read_gfx_guest_mem(nullptr, draw->scene_address, scene_tiled, scene_tiled_bytes) &&
-            read_gfx_guest_mem(nullptr, draw->lut_address, lut_tiled, lut_tiled_bytes) &&
-            bbios_detile_rgba8_2d(scene_tiled, scene_tiled_bytes, draw->width, draw->height,
-                                  draw->scene_pitch, draw->scene_padded_height, draw->scene_tile_mode,
-                                  !draw->scene_is_bgra, scene_linear) &&
-            bbios_detile_lut_r32_1d_array(lut_tiled, lut_tiled_bytes, draw->lut_width, draw->lut_pitch, lut_linear)) {
+            read_gfx_guest_mem(nullptr, draw->lut_address, lut_tiled, lut_tiled_bytes)) {
+            uint64_t frame_hash = 14695981039346656037ULL;
+            frame_hash = fnv1a_hash_u64(scene_tiled, scene_tiled_bytes, frame_hash);
+            frame_hash = fnv1a_hash_u64(lut_tiled, lut_tiled_bytes, frame_hash);
+            frame_hash = fnv1a_hash_u64(draw->push_constants, sizeof(draw->push_constants), frame_hash);
+            frame_hash ^= (static_cast<uint64_t>(draw->width) << 32) | draw->height;
+            frame_hash *= 1099511628211ULL;
+
+            if (g_gfx_last_frame_valid && g_gfx_completed_draws >= 3U && frame_hash == g_gfx_last_frame_hash) {
+                ++g_gfx_completed_draws;
+                if ((g_gfx_completed_draws % 60U) == 0U) {
+                    char line[260];
+                    int32_t vo_idx = (flip_req && flip_req->has_flip) ? flip_req->buffer_index : -1;
+                    int64_t vo_arg = (flip_req && flip_req->has_flip) ? flip_req->flip_arg : -1;
+                    snprintf(line, sizeof(line),
+                             "Metal GFX | draw #%u | flip_buf=%d | flip_arg=0x%llx | out_nonzero=%u | varied_px=%u | bgra0=%u,%u,%u,%u (cached)",
+                             g_gfx_completed_draws, vo_idx, static_cast<unsigned long long>(vo_arg),
+                             g_gfx_last_out_nonzero, g_gfx_last_varied_px,
+                             g_gfx_last_bgra0[0], g_gfx_last_bgra0[1], g_gfx_last_bgra0[2], g_gfx_last_bgra0[3]);
+                    bbios_guest_boot_log(line);
+                }
+                if ((g_gfx_completed_draws % 15U) == 0U) {
+                    present_target_on_metal_layer(g_gfx_target_tex, draw->width, draw->height);
+                }
+                ok = true;
+            } else if (bbios_detile_rgba8_2d(scene_tiled, scene_tiled_bytes, draw->width, draw->height,
+                                             draw->scene_pitch, draw->scene_padded_height, draw->scene_tile_mode,
+                                             !draw->scene_is_bgra, scene_linear) &&
+                       bbios_detile_lut_r32_1d_array(lut_tiled, lut_tiled_bytes, draw->lut_width, draw->lut_pitch, lut_linear)) {
 
             const NSUInteger rowBytes = static_cast<NSUInteger>(draw->width) * 4U;
             [g_gfx_scene_tex replaceRegion:MTLRegionMake2D(0, 0, draw->width, draw->height)
@@ -475,6 +520,11 @@ bool execute_live_fullscreen_draw_metal(
                         if (px > 0U && memcmp(out_bgra + px, out_bgra, 4U) != 0) ++varied_px;
                     }
                     ++g_gfx_completed_draws;
+                    g_gfx_last_frame_hash = frame_hash;
+                    g_gfx_last_frame_valid = true;
+                    g_gfx_last_out_nonzero = out_nonzero;
+                    g_gfx_last_varied_px = varied_px;
+                    memcpy(g_gfx_last_bgra0, out_bgra, 4U);
                     if (g_gfx_completed_draws <= 3U || (g_gfx_completed_draws % 60U) == 0U || varied_px > 0U) {
                         char line[260];
                         int32_t vo_idx = (flip_req && flip_req->has_flip) ? flip_req->buffer_index : -1;
@@ -491,6 +541,7 @@ bool execute_live_fullscreen_draw_metal(
                     }
                     ok = true;
                 }
+            }
             }
         }
 
@@ -1118,6 +1169,8 @@ extern "C" void bbios_gpu_start_live_graphics(const char *documents) {
         g_gfx_completed_draws = 0U;
         g_gfx_logged_non_fs_count = 0U;
         memset(g_gfx_logged_unhandled_op, 0, sizeof(g_gfx_logged_unhandled_op));
+        g_gfx_last_frame_hash = 0ULL;
+        g_gfx_last_frame_valid = false;
         bbios_hle_set_graphics_submit_handler(execute_graphics_submission);
         bbios_guest_boot_log("Metal GFX | executor ligado ao HLE grafico");
     }
