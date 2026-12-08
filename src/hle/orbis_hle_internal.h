@@ -36,6 +36,7 @@ uint64_t bbios_hle_resolve_or_stub_nid_ex(
 /* Active guest callback runners */
 bbios_guest_thread_runner_fn_t bbios_hle_get_guest_thread_runner(void);
 bbios_guest_compar_runner_fn_t bbios_hle_get_guest_compar_runner(void);
+void bbios_hle_boot_log(const char *message);
 
 /* Shared monotonic microsecond clock from libkernel */
 uint64_t bbios_orbis_monotonic_usec(void);

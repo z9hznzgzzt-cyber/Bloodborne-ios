@@ -643,7 +643,15 @@ uint64_t bbios_thunk_sceKernelOpen(
     if (path_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
 
     char host_path[1024];
-    if (bbios_hle_translate_orbis_path((const char *)(uintptr_t)path_ptr, host_path, sizeof(host_path)) != 0) {
+    const char *guest_path = (const char *)(uintptr_t)path_ptr;
+    if (bbios_hle_translate_orbis_path(guest_path, host_path, sizeof(host_path)) != 0) {
+        static unsigned logged_bad_open = 0U;
+        if (logged_bad_open < 16U) {
+            ++logged_bad_open;
+            char msg[260];
+            snprintf(msg, sizeof(msg), "HLE | sceKernelOpen | path invalido | %s", guest_path);
+            bbios_hle_boot_log(msg);
+        }
         return BBIOS_ORBIS_ERROR_ENOENT;
     }
 
@@ -684,7 +692,23 @@ uint64_t bbios_thunk_sceKernelOpen(
     int hfd = open(host_path, host_flags, 0644);
 #endif
     if (hfd < 0) {
+        static unsigned logged_enoent = 0U;
+        if (logged_enoent < 32U) {
+            ++logged_enoent;
+            char msg[280];
+            snprintf(msg, sizeof(msg), "HLE | sceKernelOpen | ENOENT | guest=%s", guest_path);
+            bbios_hle_boot_log(msg);
+        }
         return BBIOS_ORBIS_ERROR_ENOENT;
+    }
+    {
+        static unsigned logged_ok_open = 0U;
+        if (logged_ok_open < 24U) {
+            ++logged_ok_open;
+            char msg[280];
+            snprintf(msg, sizeof(msg), "HLE | sceKernelOpen | OK | guest=%s", guest_path);
+            bbios_hle_boot_log(msg);
+        }
     }
 
     kern_lock();

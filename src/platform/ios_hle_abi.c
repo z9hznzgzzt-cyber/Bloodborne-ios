@@ -4,6 +4,13 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
+#if !defined(_WIN32) && defined(__has_include)
+#if __has_include(<dirent.h>) && __has_include(<strings.h>)
+#include <dirent.h>
+#include <strings.h>
+#define BBIOS_HAS_POSIX_DIRENT 1
+#endif
+#endif
 
 /*
  * Orbis Universal 701-NID Trampoline Dispatcher & Call Trace Telemetry
@@ -36,6 +43,12 @@ static void (*g_boot_log)(const char *);
 
 void bbios_hle_set_boot_logger(void (*logger)(const char *)) {
     g_boot_log = logger;
+}
+
+void bbios_hle_boot_log(const char *message) {
+    if (g_boot_log && message) {
+        g_boot_log(message);
+    }
 }
 
 void bbios_hle_set_guest_thread_runner(bbios_guest_thread_runner_fn_t runner) {
@@ -137,13 +150,70 @@ int bbios_hle_find_game_root(const char *documents, char *out_path, size_t out_s
     return -1;
 }
 
+static void resolve_case_insensitive_posix(const char *root, char *full_path, size_t full_size) {
+#if defined(BBIOS_HAS_POSIX_DIRENT)
+    if (!root || !full_path || !root[0] || host_path_type(full_path) != 0) return;
+    const size_t root_len = strlen(root);
+    if (strncmp(full_path, root, root_len) != 0 || full_path[root_len] != '/') return;
+    char current[1024];
+    if (root_len >= sizeof(current)) return;
+    memcpy(current, root, root_len + 1U);
+    char rel[1024];
+    snprintf(rel, sizeof(rel), "%s", full_path + root_len + 1U);
+    char *cursor = rel;
+    while (*cursor) {
+        while (*cursor == '/') cursor++;
+        if (!*cursor) break;
+        char *slash = strchr(cursor, '/');
+        if (slash) *slash = '\0';
+        char candidate[1024];
+        snprintf(candidate, sizeof(candidate), "%s/%s", current, cursor);
+        if (host_path_type(candidate) != 0) {
+            snprintf(current, sizeof(current), "%s", candidate);
+        } else {
+            DIR *dir = opendir(current);
+            bool matched = false;
+            if (dir) {
+                struct dirent *ent;
+                while ((ent = readdir(dir)) != NULL) {
+                    if (strcasecmp(ent->d_name, cursor) == 0) {
+                        snprintf(candidate, sizeof(candidate), "%s/%s", current, ent->d_name);
+                        snprintf(current, sizeof(current), "%s", candidate);
+                        matched = true;
+                        break;
+                    }
+                }
+                closedir(dir);
+            }
+            if (!matched) {
+                snprintf(current, sizeof(current), "%s", candidate);
+            }
+        }
+        if (!slash) break;
+        cursor = slash + 1;
+    }
+    if (strlen(current) < full_size) {
+        memcpy(full_path, current, strlen(current) + 1U);
+    }
+#else
+    (void)root; (void)full_path; (void)full_size;
+#endif
+}
+
 static int join_app_path(const char *relative, char *out_path, size_t out_size) {
     const int result = join_normalized_path(g_dvdroot_path, relative, out_path, out_size);
-    if (result != 0 || strcmp(g_dvdroot_path, g_asset_root) == 0 || host_path_type(out_path)) return result;
+    if (result != 0) return result;
+    if (host_path_type(out_path)) return 0;
+    resolve_case_insensitive_posix(g_dvdroot_path, out_path, out_size);
+    if (host_path_type(out_path) || strcmp(g_dvdroot_path, g_asset_root) == 0) return 0;
     char nested[2048];
-    if (join_normalized_path(g_asset_root, relative, nested, sizeof(nested)) == 0 &&
-        host_path_type(nested) && strlen(nested) < out_size) {
-        memcpy(out_path, nested, strlen(nested) + 1);
+    if (join_normalized_path(g_asset_root, relative, nested, sizeof(nested)) == 0) {
+        if (!host_path_type(nested)) {
+            resolve_case_insensitive_posix(g_asset_root, nested, sizeof(nested));
+        }
+        if (host_path_type(nested) && strlen(nested) < out_size) {
+            memcpy(out_path, nested, strlen(nested) + 1);
+        }
     }
     return 0;
 }

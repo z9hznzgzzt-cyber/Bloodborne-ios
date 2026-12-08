@@ -175,16 +175,27 @@ static bbios_aot_fn_t lookup_aot_internal(
     uint64_t                   target_rip,
     bool                      *out_cache_hit
 ) {
+    if (g_static_shard_count == 0U && g_dyn_count == 0U) {
+        if (out_cache_hit != NULL) {
+            *out_cache_hit = false;
+        }
+        return NULL;
+    }
+
     uint64_t rva = compute_guest_rva(ctx, target_rip);
     size_t cache_idx = (size_t)((rva >> 2U) & BBIOS_AOT_CACHE_MASK);
-    uint64_t cur_gen = atomic_load_explicit(&g_aot_generation, memory_order_acquire);
+    uint64_t cur_gen = atomic_load_explicit(&g_aot_generation, memory_order_relaxed);
 
     bbios_aot_cache_slot_t *slot = &tls_aot_cache[cache_idx];
-    if (slot->generation == cur_gen && slot->tag_rva == rva && slot->fn != NULL) {
-        if (out_cache_hit != NULL) {
-            *out_cache_hit = true;
+    if (slot->generation == cur_gen && slot->tag_rva == rva) {
+        if (slot->fn != NULL) {
+            if (out_cache_hit != NULL) {
+                *out_cache_hit = true;
+            }
+            atomic_fetch_add_explicit(&g_tel_indirect_cache_hits, 1ULL, memory_order_relaxed);
+        } else if (out_cache_hit != NULL) {
+            *out_cache_hit = false;
         }
-        atomic_fetch_add_explicit(&g_tel_indirect_cache_hits, 1ULL, memory_order_relaxed);
         return slot->fn;
     }
 
@@ -213,11 +224,10 @@ static bbios_aot_fn_t lookup_aot_internal(
         }
     }
 
-    if (found != NULL) {
-        slot->tag_rva    = rva;
-        slot->fn         = found;
-        slot->generation = cur_gen;
-    }
+    /* Cache both positive hits and negative misses to avoid O(log N) bsearch per interp inst */
+    slot->tag_rva    = rva;
+    slot->fn         = found;
+    slot->generation = cur_gen;
 
     return found;
 }
