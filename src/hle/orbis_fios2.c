@@ -29,6 +29,12 @@
 #define BBIOS_MAX_FIOS_OPS             256
 #define BBIOS_FIOS_FH_BASE             100
 #define BBIOS_FIOS_OP_BASE             1000
+#define BBIOS_FIOS_MAX_PATH_LOGS       32U
+
+typedef struct bbios_fios_path_log_entry {
+    bool ok;
+    char guest_path[256];
+} bbios_fios_path_log_entry_t;
 
 typedef struct bbios_fios_fh_entry {
     bool     in_use;
@@ -43,9 +49,11 @@ typedef struct bbios_fios_op_entry {
     int64_t  actual_count;
 } bbios_fios_op_entry_t;
 
-static bool                  g_fios_initialized = false;
-static bbios_fios_fh_entry_t g_fios_fhs[BBIOS_MAX_FIOS_HANDLES];
-static bbios_fios_op_entry_t g_fios_ops[BBIOS_MAX_FIOS_OPS];
+static bool                        g_fios_initialized = false;
+static bbios_fios_fh_entry_t       g_fios_fhs[BBIOS_MAX_FIOS_HANDLES];
+static bbios_fios_op_entry_t       g_fios_ops[BBIOS_MAX_FIOS_OPS];
+static bbios_fios_path_log_entry_t g_fios_path_logs[BBIOS_FIOS_MAX_PATH_LOGS];
+static size_t                      g_fios_path_log_count = 0U;
 
 #if defined(_WIN32)
 static INIT_ONCE        g_fios_once = INIT_ONCE_STATIC_INIT;
@@ -120,8 +128,52 @@ void bbios_fios2_reset(void) {
         }
     }
     memset(g_fios_ops, 0, sizeof(g_fios_ops));
+    memset(g_fios_path_logs, 0, sizeof(g_fios_path_logs));
+    g_fios_path_log_count = 0U;
     g_fios_initialized = false;
     fios_unlock();
+}
+
+static void fios_log_path_once(
+    const char *fn_name,
+    bool        ok,
+    const char *guest_path,
+    const char *host_path
+) {
+    const char *safe_guest = (guest_path && guest_path[0] != '\0') ? guest_path : "(null)";
+    char key[256];
+    snprintf(key, sizeof(key), "%s", safe_guest);
+
+    bool emit = false;
+    fios_lock();
+    bool seen = false;
+    for (size_t i = 0U; i < g_fios_path_log_count; ++i) {
+        if (g_fios_path_logs[i].ok == ok && strcmp(g_fios_path_logs[i].guest_path, key) == 0) {
+            seen = true;
+            break;
+        }
+    }
+    if (!seen && g_fios_path_log_count < BBIOS_FIOS_MAX_PATH_LOGS) {
+        g_fios_path_logs[g_fios_path_log_count].ok = ok;
+        snprintf(g_fios_path_logs[g_fios_path_log_count].guest_path,
+                 sizeof(g_fios_path_logs[g_fios_path_log_count].guest_path), "%s", key);
+        g_fios_path_log_count++;
+        emit = true;
+    }
+    fios_unlock();
+
+    if (emit) {
+        char line[512];
+        snprintf(
+            line, sizeof(line),
+            "HLE | %s | %s | guest=%.180s | host=%.220s",
+            fn_name ? fn_name : "sceFios",
+            ok ? "OK" : "ERR",
+            safe_guest,
+            (host_path && host_path[0] != '\0') ? host_path : "(invalid)"
+        );
+        bbios_hle_boot_log(line);
+    }
 }
 
 static bbios_fios_fh_entry_t *lookup_fh(int32_t fh) {
@@ -177,14 +229,20 @@ uint64_t bbios_thunk_sceFiosFileExistsSync(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)attr_ptr; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (path_ptr == 0) return 0ULL;
+    if (path_ptr == 0) {
+        fios_log_path_once("sceFiosFileExistsSync", false, NULL, NULL);
+        return 0ULL;
+    }
 
+    const char *guest_path = (const char *)(uintptr_t)path_ptr;
     char host_path[1024];
-    if (bbios_hle_translate_orbis_path((const char *)(uintptr_t)path_ptr, host_path, sizeof(host_path)) != 0) {
+    if (bbios_hle_translate_orbis_path(guest_path, host_path, sizeof(host_path)) != 0) {
+        fios_log_path_once("sceFiosFileExistsSync", false, guest_path, NULL);
         return 0ULL;
     }
     bool exists = false;
     (void)query_host_file_size(host_path, NULL, &exists);
+    fios_log_path_once("sceFiosFileExistsSync", exists, guest_path, host_path);
     return exists ? 1ULL : 0ULL;
 }
 
@@ -193,30 +251,40 @@ uint64_t bbios_thunk_sceFiosFileGetSizeSync(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)attr_ptr; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (path_ptr == 0) return (uint64_t)(int64_t)(-2136997876LL); /* SCE_FIOS_ERROR_BAD_PATH */
+    if (path_ptr == 0) {
+        fios_log_path_once("sceFiosFileGetSizeSync", false, NULL, NULL);
+        return (uint64_t)(int64_t)(-2136997876LL); /* SCE_FIOS_ERROR_BAD_PATH */
+    }
 
+    const char *guest_path = (const char *)(uintptr_t)path_ptr;
     char host_path[1024];
-    if (bbios_hle_translate_orbis_path((const char *)(uintptr_t)path_ptr, host_path, sizeof(host_path)) != 0) {
+    if (bbios_hle_translate_orbis_path(guest_path, host_path, sizeof(host_path)) != 0) {
+        fios_log_path_once("sceFiosFileGetSizeSync", false, guest_path, NULL);
         return (uint64_t)(int64_t)(-2136997876LL);
     }
     int64_t fsize = 0;
     if (query_host_file_size(host_path, &fsize, NULL) != 0) {
+        fios_log_path_once("sceFiosFileGetSizeSync", false, guest_path, host_path);
         return (uint64_t)(int64_t)(-2136997876LL);
     }
+    fios_log_path_once("sceFiosFileGetSizeSync", true, guest_path, host_path);
     return (uint64_t)fsize;
 }
 
-uint64_t bbios_thunk_sceFiosFHOpenSync(
+static uint64_t fios_fh_open_common(
     uint64_t attr_ptr, uint64_t out_fh_ptr, uint64_t path_ptr,
-    uint64_t open_params_ptr, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+    uint64_t open_params_ptr, const char *fn_name
 ) {
-    (void)attr_ptr; (void)r8; (void)r9; (void)ctx;
+    (void)attr_ptr;
     if (out_fh_ptr == 0 || path_ptr == 0) {
+        fios_log_path_once(fn_name, false, (path_ptr != 0) ? (const char *)(uintptr_t)path_ptr : NULL, NULL);
         return BBIOS_FIOS_ERROR_BAD_PATH;
     }
 
+    const char *guest_path = (const char *)(uintptr_t)path_ptr;
     char host_path[1024];
-    if (bbios_hle_translate_orbis_path((const char *)(uintptr_t)path_ptr, host_path, sizeof(host_path)) != 0) {
+    if (bbios_hle_translate_orbis_path(guest_path, host_path, sizeof(host_path)) != 0) {
+        fios_log_path_once(fn_name, false, guest_path, NULL);
         return BBIOS_FIOS_ERROR_BAD_PATH;
     }
 
@@ -237,6 +305,7 @@ uint64_t bbios_thunk_sceFiosFHOpenSync(
     }
     if (!fp) {
         *(int32_t *)(uintptr_t)out_fh_ptr = -1;
+        fios_log_path_once(fn_name, false, guest_path, host_path);
         return BBIOS_FIOS_ERROR_BAD_PATH;
     }
 
@@ -257,12 +326,22 @@ uint64_t bbios_thunk_sceFiosFHOpenSync(
             int32_t fh = BBIOS_FIOS_FH_BASE + i;
             fios_unlock();
             *(int32_t *)(uintptr_t)out_fh_ptr = fh;
+            fios_log_path_once(fn_name, true, guest_path, host_path);
             return BBIOS_FIOS_OK;
         }
     }
     fios_unlock();
     fclose(fp);
+    fios_log_path_once(fn_name, false, guest_path, host_path);
     return BBIOS_FIOS_ERROR_OUT_OF_MEM;
+}
+
+uint64_t bbios_thunk_sceFiosFHOpenSync(
+    uint64_t attr_ptr, uint64_t out_fh_ptr, uint64_t path_ptr,
+    uint64_t open_params_ptr, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)r8; (void)r9; (void)ctx;
+    return fios_fh_open_common(attr_ptr, out_fh_ptr, path_ptr, open_params_ptr, "sceFiosFHOpenSync");
 }
 
 uint64_t bbios_thunk_sceFiosFHReadSync(
@@ -386,7 +465,8 @@ uint64_t bbios_thunk_sceFiosFHOpen(
     uint64_t attr_ptr, uint64_t out_fh_ptr, uint64_t path_ptr,
     uint64_t open_params_ptr, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    uint64_t rc = bbios_thunk_sceFiosFHOpenSync(attr_ptr, out_fh_ptr, path_ptr, open_params_ptr, r8, r9, ctx);
+    (void)r8; (void)r9; (void)ctx;
+    uint64_t rc = fios_fh_open_common(attr_ptr, out_fh_ptr, path_ptr, open_params_ptr, "sceFiosFHOpen");
     fios_lock();
     int32_t op = alloc_completed_op((int32_t)rc, 0);
     fios_unlock();

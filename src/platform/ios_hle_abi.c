@@ -29,6 +29,9 @@ static bbios_hle_trace_entry_t        g_trace_entries[BBIOS_MAX_HLE_SYMBOLS];
 static size_t                         g_trace_count          = 0;
 static atomic_bool                    g_reached_video_or_gnm = false;
 static atomic_flag                    g_entry_trace_lock = ATOMIC_FLAG_INIT;
+static atomic_uint                    g_auto_stub_boot_logs = 0U;
+
+#define BBIOS_MAX_AUTO_STUB_BOOT_LOGS 32U
 
 static char                           g_nid_str_arena[BBIOS_NID_ARENA_CAPACITY];
 static size_t                         g_nid_str_used         = 0;
@@ -271,6 +274,7 @@ void bbios_hle_init(const char *ios_documents_dir) {
     g_trace_count          = 0;
     g_nid_str_used         = 0;
     g_reached_video_or_gnm = false;
+    atomic_store_explicit(&g_auto_stub_boot_logs, 0U, memory_order_relaxed);
 
     memset(g_symbols, 0, sizeof(g_symbols));
     memset(g_trace_entries, 0, sizeof(g_trace_entries));
@@ -461,6 +465,23 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
         g_trace_entries[t_idx].call_count++;
     }
     atomic_flag_clear_explicit(&g_entry_trace_lock, memory_order_release);
+    if (first_call && g_boot_log && g_symbols[idx].handler == hle_universal_auto_stub) {
+        unsigned prev = atomic_load_explicit(&g_auto_stub_boot_logs, memory_order_relaxed);
+        while (prev < BBIOS_MAX_AUTO_STUB_BOOT_LOGS &&
+               !atomic_compare_exchange_weak_explicit(
+                   &g_auto_stub_boot_logs, &prev, prev + 1U,
+                   memory_order_relaxed, memory_order_relaxed)) {
+        }
+        if (prev < BBIOS_MAX_AUTO_STUB_BOOT_LOGS) {
+            const char *mod = (g_symbols[idx].module_name && g_symbols[idx].module_name[0] != '\0')
+                ? g_symbols[idx].module_name : "unknown";
+            const char *nid = (g_symbols[idx].nid && g_symbols[idx].nid[0] != '\0')
+                ? g_symbols[idx].nid : "?";
+            char line[192];
+            snprintf(line, sizeof(line), "HLE | auto-stub | %s!%s", mod, nid);
+            bbios_hle_boot_log(line);
+        }
+    }
     if (first_call && g_boot_log && g_symbols[idx].debug_name &&
         strcmp(g_symbols[idx].debug_name, "sceGnmDingDong") == 0) {
         g_boot_log("GNM | notificacao de fila de computacao");

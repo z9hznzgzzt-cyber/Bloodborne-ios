@@ -43,6 +43,48 @@ typedef struct bbios_gfx_fullscreen_draw {
     uint32_t push_constants[32];
 } bbios_gfx_fullscreen_draw_t;
 
+typedef struct bbios_gfx_scissor_rect {
+    uint32_t min_x;
+    uint32_t min_y;
+    uint32_t max_x;
+    uint32_t max_y;
+} bbios_gfx_scissor_rect_t;
+
+typedef struct bbios_gfx_viewport {
+    float xscale;
+    float xoffset;
+    float yscale;
+    float yoffset;
+    bool  valid;
+} bbios_gfx_viewport_t;
+
+typedef struct bbios_gfx_generic_draw {
+    uint32_t                 vs_hash;
+    uint32_t                 ps_hash;
+    uint64_t                 vs_address;
+    uint64_t                 ps_address;
+    uint32_t                 opcode;
+    uint32_t                 primitive_type;
+    uint32_t                 index_type;
+    uint32_t                 index_count;
+    uint32_t                 num_instances;
+    uint64_t                 index_base;
+    bool                     is_indexed;
+    uint64_t                 cb0_address;
+    uint32_t                 cb0_pitch;
+    uint32_t                 cb0_slice;
+    uint32_t                 cb0_info;
+    uint32_t                 cb0_attrib;
+    uint32_t                 cb0_width;
+    uint32_t                 cb0_height;
+    bool                     has_color_target;
+    uint32_t                 db_z_info;
+    bbios_gfx_scissor_rect_t scissor_rect;
+    uint32_t                 vs_user_data[16];
+    uint32_t                 ps_user_data[16];
+    bbios_gfx_viewport_t     viewport;
+} bbios_gfx_generic_draw_t;
+
 void bbios_pm4_gfx_reset_state(bbios_pm4_gfx_state_t *state);
 void bbios_pm4_gfx_apply_register_packet(
     bbios_pm4_gfx_state_t *state,
@@ -67,6 +109,16 @@ bool bbios_decode_fullscreen_draw(
     bbios_guest_read_fn          read,
     void                        *context,
     bbios_gfx_fullscreen_draw_t *out_draw
+);
+
+bool bbios_decode_generic_draw(
+    const bbios_pm4_gfx_state_t *state,
+    uint32_t                     opcode,
+    uint32_t                     arg1,
+    uint32_t                     arg2,
+    bbios_guest_read_fn          read,
+    void                        *context,
+    bbios_gfx_generic_draw_t    *out_draw
 );
 
 size_t bbios_rgba8_2d_tiled_byte_size(

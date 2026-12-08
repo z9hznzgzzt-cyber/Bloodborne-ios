@@ -219,6 +219,183 @@ bool bbios_decode_fullscreen_draw(
     return true;
 }
 
+static bool u32_is_finite_f32(uint32_t bits) {
+    return (bits & 0x7F800000U) != 0x7F800000U;
+}
+
+static bool extract_scissor_pair(uint32_t tl, uint32_t br, bbios_gfx_scissor_rect_t *out) {
+    uint32_t min_x = tl & 0x7FFFU;
+    uint32_t min_y = (tl >> 16) & 0x7FFFU;
+    uint32_t max_x = br & 0x7FFFU;
+    uint32_t max_y = (br >> 16) & 0x7FFFU;
+    if (max_x <= min_x || max_y <= min_y) {
+        return false;
+    }
+    out->min_x = min_x;
+    out->min_y = min_y;
+    out->max_x = max_x;
+    out->max_y = max_y;
+    return true;
+}
+
+static bool decode_scissor_rect(const uint32_t *ctx, bbios_gfx_scissor_rect_t *out) {
+    if (ctx[0x0DU] != 0U) {
+        if (!extract_scissor_pair(ctx[0x0CU], ctx[0x0DU], out)) {
+            return false;
+        }
+        if (ctx[0x91U] != 0U) {
+            bbios_gfx_scissor_rect_t generic;
+            if (!extract_scissor_pair(ctx[0x90U], ctx[0x91U], &generic)) {
+                return false;
+            }
+            if (generic.min_x > out->min_x) out->min_x = generic.min_x;
+            if (generic.min_y > out->min_y) out->min_y = generic.min_y;
+            if (generic.max_x < out->max_x) out->max_x = generic.max_x;
+            if (generic.max_y < out->max_y) out->max_y = generic.max_y;
+            if (out->max_x <= out->min_x || out->max_y <= out->min_y) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (ctx[0x91U] != 0U) {
+        return extract_scissor_pair(ctx[0x90U], ctx[0x91U], out);
+    }
+    if (ctx[0x82U] != 0U) {
+        return extract_scissor_pair(ctx[0x81U], ctx[0x82U], out);
+    }
+    return false;
+}
+
+static void decode_viewport(const uint32_t *ctx, bbios_gfx_viewport_t *out) {
+    uint32_t xs = ctx[0x10FU];
+    uint32_t xo = ctx[0x110U];
+    uint32_t ys = ctx[0x111U];
+    uint32_t yo = ctx[0x112U];
+    if ((xs != 0U || ys != 0U) &&
+        u32_is_finite_f32(xs) && u32_is_finite_f32(xo) &&
+        u32_is_finite_f32(ys) && u32_is_finite_f32(yo)) {
+        memcpy(&out->xscale,  &xs, sizeof(float));
+        memcpy(&out->xoffset, &xo, sizeof(float));
+        memcpy(&out->yscale,  &ys, sizeof(float));
+        memcpy(&out->yoffset, &yo, sizeof(float));
+        out->valid = true;
+    }
+}
+
+bool bbios_decode_generic_draw(
+    const bbios_pm4_gfx_state_t *state,
+    uint32_t                     opcode,
+    uint32_t                     arg1,
+    uint32_t                     arg2,
+    bbios_guest_read_fn          read,
+    void                        *context,
+    bbios_gfx_generic_draw_t    *out_draw
+) {
+    if (!state || !read || !out_draw) return false;
+
+    bool is_indexed = false;
+    switch (opcode) {
+        case 0x2DU: /* DRAW_INDEX_AUTO */
+            if (arg1 == 0U || (arg2 != 0U && (arg2 & 3U) != 2U)) {
+                return false;
+            }
+            is_indexed = false;
+            break;
+        case 0x27U: /* DRAW_INDEX_2 */
+        case 0x28U: /* DRAW_INDEX_OFFSET_2 */
+            if (arg1 == 0U || (arg2 & 3U) != 0U ||
+                state->index_base == 0ULL || (state->index_type & 3U) > 1U) {
+                return false;
+            }
+            if (state->index_buffer_size != 0U && arg1 > state->index_buffer_size) {
+                return false;
+            }
+            is_indexed = true;
+            break;
+        default:
+            return false;
+    }
+
+    uint32_t prim_type = state->primitive_type
+        ? state->primitive_type
+        : (state->uconfig_registers[0x242U] & 0x3FU);
+    if (prim_type == 0U) {
+        return false;
+    }
+
+    const uint32_t *sh  = state->shader_registers;
+    const uint32_t *ctx = state->context_registers;
+
+    uint64_t vs_addr = ((((uint64_t)(sh[0x49] & 0xFFU)) << 32) | sh[0x48]) << 8;
+    uint64_t ps_addr = ((((uint64_t)(sh[0x09] & 0xFFU)) << 32) | sh[0x08]) << 8;
+    if (vs_addr == 0ULL) {
+        return false;
+    }
+
+    uint32_t vs_hash = 0U;
+    if (!bbios_read_orbshdr_hash(read, context, vs_addr, &vs_hash, NULL)) {
+        return false;
+    }
+
+    uint32_t ps_hash = 0U;
+    if (ps_addr != 0ULL && !bbios_read_orbshdr_hash(read, context, ps_addr, &ps_hash, NULL)) {
+        return false;
+    }
+
+    bbios_gfx_generic_draw_t result;
+    memset(&result, 0, sizeof(result));
+
+    if (!decode_scissor_rect(ctx, &result.scissor_rect)) {
+        return false;
+    }
+
+    result.db_z_info = ctx[0x10U];
+    const uint32_t *cb = ctx + 0x318U;
+    if (cb[0] != 0U) {
+        uint32_t cb_pitch  = ((cb[1] & 0x7FFU) + 1U) * 8U;
+        uint32_t cb_slices = ((cb[2] & 0x3FFFFFU) + 1U) * 64U;
+        if (cb_pitch == 0U || (cb_slices % cb_pitch) != 0U) {
+            return false;
+        }
+        uint32_t cb_height = cb_slices / cb_pitch;
+        if (cb_height == 0U || cb_pitch > 16384U || cb_height > 16384U) {
+            return false;
+        }
+        result.has_color_target = true;
+        result.cb0_address      = ((uint64_t)cb[0]) << 8;
+        result.cb0_pitch        = cb_pitch;
+        result.cb0_slice        = cb_slices;
+        result.cb0_info         = cb[4];
+        result.cb0_attrib       = cb[5];
+        result.cb0_width        = cb_pitch;
+        result.cb0_height       = cb_height;
+    } else if ((result.db_z_info & 0x7U) == 0U) {
+        return false;
+    }
+
+    result.vs_hash        = vs_hash;
+    result.ps_hash        = ps_hash;
+    result.vs_address     = vs_addr;
+    result.ps_address     = ps_addr;
+    result.opcode         = opcode;
+    result.primitive_type = prim_type;
+    result.index_type     = is_indexed ? state->index_type : 0U;
+    result.index_count    = arg1;
+    result.num_instances  = state->num_instances ? state->num_instances : 1U;
+    result.index_base     = is_indexed ? state->index_base : 0ULL;
+    result.is_indexed     = is_indexed;
+
+    memcpy(result.vs_user_data, sh + 0x4CU, sizeof(result.vs_user_data));
+    if (ps_addr != 0ULL) {
+        memcpy(result.ps_user_data, sh + 0x0CU, sizeof(result.ps_user_data));
+    }
+    decode_viewport(ctx, &result.viewport);
+
+    *out_draw = result;
+    return true;
+}
+
 static size_t compute_rgba8_2d_texel_offset(uint32_t x, uint32_t y, uint32_t pitch, uint32_t tile_mode) {
     if (tile_mode == 8U || tile_mode == 31U) {
         return (size_t)y * pitch + x;

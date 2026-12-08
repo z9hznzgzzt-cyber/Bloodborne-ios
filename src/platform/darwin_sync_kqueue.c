@@ -320,7 +320,7 @@ uint64_t bbios_equeue_add_kernel_event(
 
 #if defined(__APPLE__)
     struct kevent kev;
-    EV_SET(&kev, encode_kqueue_ident(filter, ident), EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    EV_SET(&kev, encode_kqueue_ident(filter, ident), EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)udata);
     if (kevent(eq->kq_fd, &kev, 1, NULL, 0, NULL) < 0) {
         return BBIOS_ORBIS_ERROR_EINVAL;
     }
@@ -445,12 +445,12 @@ void bbios_equeue_trigger_kernel_event(int16_t filter, uint64_t ident, int64_t d
 }
 
 uint64_t bbios_thunk_sceKernelAddUserEvent(
-    uint64_t eq_handle, uint64_t event_id, uint64_t rdx,
+    uint64_t eq_handle, uint64_t event_id, uint64_t udata,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
     return bbios_equeue_add_kernel_event(
-        eq_handle, (uint64_t)(uintptr_t)(int32_t)event_id, BBIOS_ORBIS_EVFILT_USER, 0ULL
+        eq_handle, (uint64_t)(uintptr_t)(int32_t)event_id, BBIOS_ORBIS_EVFILT_USER, udata
     );
 }
 
@@ -474,6 +474,7 @@ uint64_t bbios_thunk_sceKernelTriggerUserEvent(
 
     uintptr_t ident = (uintptr_t)(int32_t)event_id;
     bool found = false;
+    uint64_t slot_udata = udata;
 
 #if defined(_WIN32)
     EnterCriticalSection(&eq->lock);
@@ -487,7 +488,10 @@ uint64_t bbios_thunk_sceKernelTriggerUserEvent(
             eq->user_events[i].ident == ident) {
             eq->user_events[i].triggered = true;
             eq->user_events[i].data      = 0;
-            eq->user_events[i].udata     = udata;
+            if (udata != 0ULL) {
+                eq->user_events[i].udata = udata;
+            }
+            slot_udata = eq->user_events[i].udata;
             found = true;
             break;
         }
@@ -497,18 +501,20 @@ uint64_t bbios_thunk_sceKernelTriggerUserEvent(
     pthread_mutex_unlock(&eq->lock);
     if (!found) return BBIOS_ORBIS_ERROR_ENOENT;
     struct kevent kev;
-    EV_SET(&kev, ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, (void *)(uintptr_t)udata);
+    EV_SET(&kev, ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, (void *)(uintptr_t)slot_udata);
     if (kevent(eq->kq_fd, &kev, 1, NULL, 0, NULL) < 0) {
         return BBIOS_ORBIS_ERROR_EINVAL;
     }
     return BBIOS_ORBIS_OK;
 #elif defined(_WIN32)
+    (void)slot_udata;
     if (found) {
         WakeAllConditionVariable(&eq->cv);
     }
     LeaveCriticalSection(&eq->lock);
     return found ? BBIOS_ORBIS_OK : BBIOS_ORBIS_ERROR_ENOENT;
 #else
+    (void)slot_udata;
     if (found) {
         pthread_cond_broadcast(&eq->cv);
     }
@@ -579,6 +585,18 @@ uint64_t bbios_thunk_sceKernelWaitEqueue(
                     eq->user_events[s].triggered = false;
                     out_data  = eq->user_events[s].data;
                     out_udata = eq->user_events[s].udata;
+                    break;
+                }
+            }
+        } else if (out_filt == BBIOS_ORBIS_EVFILT_USER) {
+            for (int s = 0; s < BBIOS_MAX_USER_EVENTS_PER_EQ; ++s) {
+                if (eq->user_events[s].registered &&
+                    eq->user_events[s].filter == BBIOS_ORBIS_EVFILT_USER &&
+                    eq->user_events[s].ident == (uintptr_t)raw_ident) {
+                    eq->user_events[s].triggered = false;
+                    if (out_udata == 0ULL) {
+                        out_udata = eq->user_events[s].udata;
+                    }
                     break;
                 }
             }
@@ -962,6 +980,74 @@ uint64_t bbios_thunk_scePthreadCondTimedwait(
     }
     int rc = pthread_cond_timedwait(&c->cv, &m->mtx, &abs_ts);
     return (rc == 0) ? BBIOS_ORBIS_OK : BBIOS_ORBIS_ERROR_ETIMEDOUT;
+#endif
+}
+
+uint64_t bbios_thunk_posix_pthread_cond_timedwait(
+    uint64_t cond_ptr, uint64_t mutex_ptr, uint64_t abstime_ptr,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (abstime_ptr == 0) {
+        return (BBIOS_ORBIS_ERROR_EINVAL & 0xFFFFULL);
+    }
+
+    const int64_t *ts_raw = (const int64_t *)(uintptr_t)abstime_ptr;
+    int64_t abs_sec  = ts_raw[0];
+    int64_t abs_nsec = ts_raw[1];
+    if (abs_sec < 0 || abs_nsec < 0 || abs_nsec >= 1000000000LL) {
+        return (BBIOS_ORBIS_ERROR_EINVAL & 0xFFFFULL);
+    }
+
+    bbios_cond_entry_t  *c = get_or_lazy_init_cond(cond_ptr);
+    bbios_mutex_entry_t *m = get_or_lazy_init_mutex(mutex_ptr);
+    if (!c || !m) {
+        return (BBIOS_ORBIS_ERROR_EINVAL & 0xFFFFULL);
+    }
+
+#if defined(_WIN32)
+    struct timespec now = {0};
+    timespec_get(&now, TIME_UTC);
+    int64_t delta_sec  = abs_sec - (int64_t)now.tv_sec;
+    int64_t delta_nsec = abs_nsec - (int64_t)now.tv_nsec;
+    if (delta_nsec < 0) {
+        delta_sec  -= 1;
+        delta_nsec += 1000000000LL;
+    }
+    if (delta_sec < 0 || (delta_sec == 0 && delta_nsec <= 0)) {
+        return (BBIOS_ORBIS_ERROR_ETIMEDOUT & 0xFFFFULL);
+    }
+    DWORD wait_ms;
+    if (delta_sec > 4000000LL) {
+        wait_ms = INFINITE;
+    } else {
+        uint64_t total_ms = (uint64_t)delta_sec * 1000ULL +
+                            ((uint64_t)delta_nsec + 999999ULL) / 1000000ULL;
+        wait_ms = (total_ms >= (uint64_t)INFINITE) ? (INFINITE - 1U) : (DWORD)total_ms;
+    }
+    if (SleepConditionVariableCS(&c->cv, &m->cs, wait_ms)) {
+        return BBIOS_ORBIS_OK;
+    }
+    return (GetLastError() == ERROR_TIMEOUT)
+        ? (BBIOS_ORBIS_ERROR_ETIMEDOUT & 0xFFFFULL)
+        : (BBIOS_ORBIS_ERROR_EINVAL & 0xFFFFULL);
+#else
+    struct timespec now = {0};
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (abs_sec < (int64_t)now.tv_sec ||
+        (abs_sec == (int64_t)now.tv_sec && abs_nsec <= (int64_t)now.tv_nsec)) {
+        return (BBIOS_ORBIS_ERROR_ETIMEDOUT & 0xFFFFULL);
+    }
+    struct timespec abs_ts;
+    abs_ts.tv_sec  = (time_t)abs_sec;
+    abs_ts.tv_nsec = (long)abs_nsec;
+    int rc = pthread_cond_timedwait(&c->cv, &m->mtx, &abs_ts);
+    if (rc == 0) {
+        return BBIOS_ORBIS_OK;
+    }
+    return (rc == EINVAL)
+        ? (BBIOS_ORBIS_ERROR_EINVAL & 0xFFFFULL)
+        : (BBIOS_ORBIS_ERROR_ETIMEDOUT & 0xFFFFULL);
 #endif
 }
 
@@ -1574,7 +1660,7 @@ void bbios_register_darwin_sync_nids(void) {
     bbios_hle_register_nid("libkernel", "0TyVk4MSLt0", "pthread_cond_init", bbios_thunk_scePthreadCondInit);
     bbios_hle_register_nid("libkernel", "RXXqi4CtF8w", "pthread_cond_destroy", bbios_thunk_scePthreadCondDestroy);
     bbios_hle_register_nid("libkernel", "Op8TBGY5KHg", "pthread_cond_wait", bbios_thunk_scePthreadCondWait);
-    bbios_hle_register_nid("libkernel", "27bAgiJmOh0", "pthread_cond_timedwait", bbios_thunk_scePthreadCondTimedwait);
+    bbios_hle_register_nid("libkernel", "27bAgiJmOh0", "pthread_cond_timedwait", bbios_thunk_posix_pthread_cond_timedwait);
     bbios_hle_register_nid("libkernel", "2MOy+rUfuhQ", "pthread_cond_signal", bbios_thunk_scePthreadCondSignal);
     bbios_hle_register_nid("libkernel", "mkx2fVhNMsg", "pthread_cond_broadcast", bbios_thunk_scePthreadCondBroadcast);
 

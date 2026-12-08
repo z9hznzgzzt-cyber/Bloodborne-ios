@@ -90,16 +90,17 @@ typedef struct bbios_orbis_pad_data {
 } bbios_orbis_pad_data_t;
 
 typedef struct bbios_savedata_mount_result {
-    char     mount_point[16]; /* e.g. "/savedata0" */
-    uint64_t required_blocks;
-    uint32_t unused;
-    uint32_t mount_status;
-    uint8_t  reserved[32];
+    char     mount_point[16]; /* +0x00: e.g. "/savedata0" */
+    uint64_t required_blocks; /* +0x10 */
+    uint32_t mount_status;    /* +0x18 */
+    uint32_t unused;          /* +0x1C */
+    uint8_t  reserved[32];    /* +0x20 */
 } bbios_savedata_mount_result_t;
 #pragma pack(pop)
 
 _Static_assert(sizeof(bbios_orbis_pad_data_t) == 120, "Orbis ScePadData must be 120 bytes");
 _Static_assert(sizeof(bbios_savedata_mount_result_t) == 64, "Orbis SceSaveDataMountResult must be 64 bytes");
+_Static_assert(offsetof(bbios_savedata_mount_result_t, mount_status) == 0x18, "Orbis SceSaveDataMountResult mountStatus must be at +0x18");
 
 /*
  * Packed atomic controller state shared between Swift UI (@MainActor) and guest x86-64 thread:
@@ -136,6 +137,53 @@ static atomic_flag        g_compute_queue_lock  = ATOMIC_FLAG_INIT;
 static bbios_gnm_compute_queue_t g_compute_queues[64];
 static _Atomic(bbios_gnm_compute_notify_fn) g_compute_notify;
 static _Atomic(bbios_gnm_gfx_submit_fn)     g_gfx_submit_handler;
+
+#define BBIOS_SUBSYS_MAX_BOOT_LOGS 24U
+
+enum {
+    BBIOS_SUBSYS_LOG_PAD_INIT = 0,
+    BBIOS_SUBSYS_LOG_PAD_OPEN,
+    BBIOS_SUBSYS_LOG_SYS_HIDE_SPLASH,
+    BBIOS_SUBSYS_LOG_SYS_GET_STATUS,
+    BBIOS_SUBSYS_LOG_SYS_PARAM_INT,
+    BBIOS_SUBSYS_LOG_USER_INIT,
+    BBIOS_SUBSYS_LOG_USER_INITIAL,
+    BBIOS_SUBSYS_LOG_USER_LOGIN_LIST,
+    BBIOS_SUBSYS_LOG_USER_NAME,
+    BBIOS_SUBSYS_LOG_USER_EVENT,
+    BBIOS_SUBSYS_LOG_NET_CTL_STATE,
+    BBIOS_SUBSYS_LOG_NP_STATE,
+    BBIOS_SUBSYS_LOG_SAVEDATA_INIT,
+    BBIOS_SUBSYS_LOG_SAVEDATA_MOUNT2,
+    BBIOS_SUBSYS_LOG_SAVEDATA_SEARCH,
+    BBIOS_SUBSYS_LOG_APP_CONTENT_INIT,
+    BBIOS_SUBSYS_LOG_APP_CONTENT_PARAM,
+    BBIOS_SUBSYS_LOG_PLAYGO_INIT,
+    BBIOS_SUBSYS_LOG_PLAYGO_OPEN,
+    BBIOS_SUBSYS_LOG_TROPHY_CONTEXT,
+    BBIOS_SUBSYS_LOG_TROPHY_HANDLE,
+    BBIOS_SUBSYS_LOG_TROPHY_REGISTER,
+    BBIOS_SUBSYS_LOG_VIDEOOUT_OPEN,
+    BBIOS_SUBSYS_LOG_AUDIOOUT_OPEN,
+    BBIOS_SUBSYS_LOG_COUNT
+};
+
+static atomic_bool g_subsys_logged[BBIOS_SUBSYS_LOG_COUNT];
+static atomic_uint g_subsys_log_total = 0U;
+
+static bool subsys_should_log_once(unsigned slot) {
+    if (slot >= BBIOS_SUBSYS_LOG_COUNT) return false;
+    if (atomic_exchange_explicit(&g_subsys_logged[slot], true, memory_order_relaxed)) {
+        return false;
+    }
+    unsigned prev = atomic_load_explicit(&g_subsys_log_total, memory_order_relaxed);
+    while (prev < BBIOS_SUBSYS_MAX_BOOT_LOGS &&
+           !atomic_compare_exchange_weak_explicit(
+               &g_subsys_log_total, &prev, prev + 1U,
+               memory_order_relaxed, memory_order_relaxed)) {
+    }
+    return prev < BBIOS_SUBSYS_MAX_BOOT_LOGS;
+}
 
 #pragma pack(push, 1)
 typedef struct bbios_orbis_flip_status {
@@ -242,6 +290,10 @@ void bbios_subsystems_reset(void) {
     g_net_errno_slot   = 0;
     g_splash_hidden    = false;
     g_savedata_mounted = false;
+    for (unsigned i = 0U; i < BBIOS_SUBSYS_LOG_COUNT; ++i) {
+        atomic_store_explicit(&g_subsys_logged[i], false, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_subsys_log_total, 0U, memory_order_relaxed);
 }
 
 /* =========================================================================
@@ -282,6 +334,9 @@ uint64_t bbios_thunk_scePadInit(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_PAD_INIT)) {
+        bbios_hle_boot_log("HLE | scePadInit | status=0x00000000");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -289,7 +344,13 @@ uint64_t bbios_thunk_scePadOpen(
     uint64_t user_id, uint64_t type, uint64_t index,
     uint64_t param_ptr, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    (void)user_id; (void)type; (void)index; (void)param_ptr; (void)r8; (void)r9; (void)ctx;
+    (void)param_ptr; (void)r8; (void)r9; (void)ctx;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_PAD_OPEN)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | scePadOpen | user=%d type=%u index=%u handle=%d",
+                 (int32_t)user_id, (uint32_t)type, (uint32_t)index, BBIOS_PAD_HANDLE_PRIMARY);
+        bbios_hle_boot_log(line);
+    }
     return (uint64_t)BBIOS_PAD_HANDLE_PRIMARY;
 }
 
@@ -358,6 +419,7 @@ uint64_t bbios_thunk_scePadGetControllerInformation(
     res[1] = 942;
     info[8]  = 13; /* deadZoneLeft */
     info[9]  = 13; /* deadZoneRight */
+    info[11] = 1;  /* connectedCount */
     info[12] = 1;  /* connected */
     return BBIOS_ORBIS_OK;
 }
@@ -388,6 +450,9 @@ uint64_t bbios_thunk_sceSystemServiceHideSplashScreen(
 ) {
     (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     g_splash_hidden = true;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SYS_HIDE_SPLASH)) {
+        bbios_hle_boot_log("HLE | sceSystemServiceHideSplashScreen | status=0x00000000");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -396,11 +461,24 @@ uint64_t bbios_thunk_sceSystemServiceGetStatus(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (status_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    if (status_ptr == 0) {
+        if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SYS_GET_STATUS)) {
+            char line[128];
+            snprintf(line, sizeof(line), "HLE | sceSystemServiceGetStatus | status=0x%08x splash=%u",
+                     (uint32_t)BBIOS_ORBIS_ERROR_EINVAL, g_splash_hidden ? 1U : 0U);
+            bbios_hle_boot_log(line);
+        }
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
     uint8_t *st = (uint8_t *)(uintptr_t)status_ptr;
-    memset(st, 0, 64);
-    /* Reflect whether splash screen has already been hidden (isOutOfVrPlayAreaOrSplashCleared) */
-    st[16] = g_splash_hidden ? 1U : 0U;
+    /* SceSystemServiceStatus is 8 bytes on SDK 2.x (eventNum + 4 status bools); avoid stack overrun. */
+    memset(st, 0, 8);
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SYS_GET_STATUS)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceSystemServiceGetStatus | status=0x00000000 splash=%u",
+                 g_splash_hidden ? 1U : 0U);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -417,6 +495,9 @@ uint64_t bbios_thunk_sceUserServiceInitialize(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)params_ptr; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_USER_INIT)) {
+        bbios_hle_boot_log("HLE | sceUserServiceInitialize | status=0x00000000");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -425,8 +506,22 @@ uint64_t bbios_thunk_sceUserServiceGetInitialUser(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (out_user_id_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    if (out_user_id_ptr == 0) {
+        if (subsys_should_log_once(BBIOS_SUBSYS_LOG_USER_INITIAL)) {
+            char line[128];
+            snprintf(line, sizeof(line), "HLE | sceUserServiceGetInitialUser | status=0x%08x",
+                     (uint32_t)BBIOS_ORBIS_ERROR_EINVAL);
+            bbios_hle_boot_log(line);
+        }
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
     *(int32_t *)(uintptr_t)out_user_id_ptr = BBIOS_DEFAULT_USER_ID;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_USER_INITIAL)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceUserServiceGetInitialUser | status=0x00000000 user=%d",
+                 BBIOS_DEFAULT_USER_ID);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -441,6 +536,9 @@ uint64_t bbios_thunk_sceUserServiceGetLoginUserIdList(
     ids[1] = -1;
     ids[2] = -1;
     ids[3] = -1;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_USER_LOGIN_LIST)) {
+        bbios_hle_boot_log("HLE | sceUserServiceGetLoginUserIdList | status=0x00000000");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -456,6 +554,12 @@ static uint64_t hle_sceUserServiceGetUserName(
     size_t need = strlen(hunter) + 1U;
     if (buf_size < need) return BBIOS_USER_SERVICE_ERROR_BUFFER_SHORT;
     memcpy((void *)(uintptr_t)name_ptr, hunter, need);
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_USER_NAME)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceUserServiceGetUserName | status=0x00000000 user=%d",
+                 (int32_t)user_id);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -471,6 +575,9 @@ static uint64_t hle_sceUserServiceGetEvent(
     int32_t *ev = (int32_t *)(uintptr_t)event_ptr;
     ev[0] = 0; /* SCE_USER_SERVICE_EVENT_TYPE_LOGIN */
     ev[1] = BBIOS_DEFAULT_USER_ID;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_USER_EVENT)) {
+        bbios_hle_boot_log("HLE | sceUserServiceGetEvent | LOGIN user=1");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -492,6 +599,12 @@ static uint64_t hle_sceSystemServiceParamGetInt(
         default:   val = 0; break;
     }
     *(int32_t *)(uintptr_t)out_val_ptr = val;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SYS_PARAM_INT)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceSystemServiceParamGetInt | id=%d val=%d",
+                 (int32_t)param_id, val);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -518,6 +631,9 @@ static uint64_t hle_sceNetCtlGetState(
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (out_state_ptr == 0) return 0x80412107ULL;
     *(int32_t *)(uintptr_t)out_state_ptr = 0; /* SCE_NET_CTL_STATE_DISCONNECTED */
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_NET_CTL_STATE)) {
+        bbios_hle_boot_log("HLE | sceNetCtlGetState | status=0x00000000 state=0");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -543,9 +659,20 @@ static uint64_t hle_sceNpGetState(
     uint64_t user_id, uint64_t out_state_ptr, uint64_t rdx,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    (void)user_id; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (out_state_ptr == 0) return 0x80550003ULL;
+    (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (out_state_ptr == 0) {
+        if (subsys_should_log_once(BBIOS_SUBSYS_LOG_NP_STATE)) {
+            bbios_hle_boot_log("HLE | sceNpGetState | status=0x80550003");
+        }
+        return 0x80550003ULL;
+    }
     *(int32_t *)(uintptr_t)out_state_ptr = 1; /* SCE_NP_STATE_SIGNED_OUT */
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_NP_STATE)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceNpGetState | status=0x00000000 user=%d state=1",
+                 (int32_t)user_id);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -604,6 +731,9 @@ uint64_t bbios_thunk_sceSaveDataInitialize3(
 ) {
     (void)init_params_ptr; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     ensure_directory_hierarchy(bbios_hle_get_savedata_path());
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SAVEDATA_INIT)) {
+        bbios_hle_boot_log("HLE | sceSaveDataInitialize3 | status=0x00000000");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -613,6 +743,12 @@ uint64_t bbios_thunk_sceSaveDataMount2(
 ) {
     (void)mount_req_ptr; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (mount_res_ptr == 0) {
+        if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SAVEDATA_MOUNT2)) {
+            char line[128];
+            snprintf(line, sizeof(line), "HLE | sceSaveDataMount2 | status=0x%08x",
+                     (uint32_t)BBIOS_ORBIS_ERROR_EINVAL);
+            bbios_hle_boot_log(line);
+        }
         return BBIOS_ORBIS_ERROR_EINVAL;
     }
 
@@ -624,6 +760,9 @@ uint64_t bbios_thunk_sceSaveDataMount2(
     res->required_blocks = 0;
     res->mount_status    = 1U; /* SCE_SAVE_DATA_MOUNT_STATUS_CREATED */
     g_savedata_mounted   = true;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SAVEDATA_MOUNT2)) {
+        bbios_hle_boot_log("HLE | sceSaveDataMount2 | status=0x00000000 mount=/savedata0");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -646,7 +785,13 @@ uint64_t bbios_thunk_sceSaveDataDirNameSearch(
 ) {
     (void)cond_ptr; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (res_ptr != 0) {
-        memset((void *)(uintptr_t)res_ptr, 0, 64);
+        /* SceSaveDataDirNameSearchResult: zero output counts (hitNum @ +0x00, setNum @ +0x14) only. */
+        uint32_t *res = (uint32_t *)(uintptr_t)res_ptr;
+        res[0] = 0U;
+        res[5] = 0U;
+    }
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_SAVEDATA_SEARCH)) {
+        bbios_hle_boot_log("HLE | sceSaveDataDirNameSearch | status=0x00000000 hits=0");
     }
     return BBIOS_ORBIS_OK;
 }
@@ -674,6 +819,12 @@ uint64_t bbios_thunk_sceAudioOutOpen(
             g_audio_ports[i].grain_samples          = (grain_len > 0) ? (uint32_t)grain_len : 256U;
             g_audio_ports[i].sample_rate            = (freq > 0) ? (uint32_t)freq : 48000U;
             g_audio_ports[i].total_frames_submitted = 0;
+            if (subsys_should_log_once(BBIOS_SUBSYS_LOG_AUDIOOUT_OPEN)) {
+                char line[128];
+                snprintf(line, sizeof(line), "HLE | sceAudioOutOpen | handle=%d rate=%u",
+                         i + 1, g_audio_ports[i].sample_rate);
+                bbios_hle_boot_log(line);
+            }
             return (uint64_t)(i + 1);
         }
     }
@@ -813,6 +964,9 @@ uint64_t bbios_thunk_sceVideoOutOpen(
         g_videoout_open = true;
     }
     videoout_lock_release();
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_VIDEOOUT_OPEN)) {
+        bbios_hle_boot_log("HLE | sceVideoOutOpen | handle=1");
+    }
     return 1ULL; /* Primary VideoOut handle */
 }
 
@@ -1501,7 +1655,6 @@ static uint64_t submit_gnm_common(
         g_videoout_flip_status.gc_queue_num     += 1;
         g_videoout_flip_status.flip_pending_num += 1;
         g_videoout_flip_status.submit_tsc        = bbios_orbis_monotonic_usec() * 1000ULL;
-        g_videoout_buffer_labels[flip_req->buffer_index] = 1ULL;
         videoout_lock_release();
     }
 
@@ -1509,14 +1662,21 @@ static uint64_t submit_gnm_common(
     bbios_gnm_gfx_submit_fn handler = atomic_load(&g_gfx_submit_handler);
     if (handler) {
         exec_rc = handler((uint32_t)count, dcbs, dszs, ccbs, cszs, flip_req);
-        if (exec_rc < 0) return BBIOS_ORBIS_ERROR_EINVAL;
     }
 #if defined(BBIOS_HAS_METAL_BACKEND)
     if (!handler) {
         exec_rc = bbios_gpu_submit_gnm_command_buffers((uint32_t)count, dcbs, dszs, ccbs, cszs);
-        if (exec_rc < 0) return BBIOS_ORBIS_ERROR_EINVAL;
     }
 #endif
+    if (exec_rc < 0) {
+        if (flip_req && flip_req->has_flip) {
+            videoout_lock_acquire();
+            if (g_videoout_flip_status.gc_queue_num > 0) g_videoout_flip_status.gc_queue_num -= 1;
+            if (g_videoout_flip_status.flip_pending_num > 0) g_videoout_flip_status.flip_pending_num -= 1;
+            videoout_lock_release();
+        }
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
 
     if (exec_rc > 0) {
         bbios_hle_retire_dcb_fences((uint32_t)count, dcbs, dszs);
@@ -1525,6 +1685,10 @@ static uint64_t submit_gnm_common(
                 flip_req->video_handle, flip_req->buffer_index, flip_req->flip_arg
             );
         }
+    } else if (flip_req && flip_req->has_flip) {
+        videoout_lock_acquire();
+        g_videoout_buffer_labels[flip_req->buffer_index] = 1ULL;
+        videoout_lock_release();
     }
 
     return BBIOS_ORBIS_OK;
@@ -1636,6 +1800,9 @@ static uint64_t hle_sceAppContentInitialize(
     if (boot_param_ptr != 0ULL) {
         memset((void *)(uintptr_t)boot_param_ptr, 0, 32U);
     }
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_APP_CONTENT_INIT)) {
+        bbios_hle_boot_log("HLE | sceAppContentInitialize | status=0x00000000");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -1644,9 +1811,16 @@ static uint64_t hle_sceAppContentAppParamGetInt(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    int32_t val = (param_id == 0ULL) ? 3 : 0;
     if (out_value_ptr != 0ULL) {
         /* param_id 0 = SKU_FLAG -> 3 (SCE_APP_CONTENT_APPPARAM_SKU_FLAG_FULL, GOTY + Old Hunters) */
-        *(int32_t *)(uintptr_t)out_value_ptr = (param_id == 0ULL) ? 3 : 0;
+        *(int32_t *)(uintptr_t)out_value_ptr = val;
+    }
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_APP_CONTENT_PARAM)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceAppContentAppParamGetInt | id=%u val=%d",
+                 (uint32_t)param_id, val);
+        bbios_hle_boot_log(line);
     }
     return BBIOS_ORBIS_OK;
 }
@@ -1671,6 +1845,11 @@ static uint64_t hle_scePlayGoInitialize(
             fclose(fp);
         }
     }
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_PLAYGO_INIT)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | scePlayGoInitialize | chunks=%u", g_playgo_chunks);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -1681,6 +1860,9 @@ static uint64_t hle_scePlayGoOpen(
     (void)param_ptr; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (out_handle_ptr == 0ULL) return 0x80B2000AULL;
     *(int32_t *)(uintptr_t)out_handle_ptr = 1;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_PLAYGO_OPEN)) {
+        bbios_hle_boot_log("HLE | scePlayGoOpen | status=0x00000000 handle=1");
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -1735,13 +1917,65 @@ static uint64_t hle_sceDialogStatusFinished(
     return 3ULL; /* SCE_COMMON_DIALOG_STATUS_FINISHED */
 }
 
-static uint64_t hle_sceTrophyOutHandle(
+static uint64_t hle_sceDialogGetResult(
+    uint64_t result_ptr, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (result_ptr == 0ULL) return BBIOS_ORBIS_ERROR_EINVAL;
+    int32_t *res = (int32_t *)(uintptr_t)result_ptr;
+    res[0] = 0; /* mode */
+    res[1] = 0; /* result = SCE_OK */
+    res[2] = 1; /* buttonId = OK */
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t trophy_out_handle_common(uint64_t out_ptr, unsigned slot, const char *fn_name) {
+    if (out_ptr == 0ULL) {
+        if (subsys_should_log_once(slot)) {
+            char line[128];
+            snprintf(line, sizeof(line), "HLE | %s | status=0x80551604", fn_name);
+            bbios_hle_boot_log(line);
+        }
+        return 0x80551604ULL;
+    }
+    int32_t handle = (int32_t)atomic_fetch_add(&g_net_next_handle, 1U);
+    *(int32_t *)(uintptr_t)out_ptr = handle;
+    if (subsys_should_log_once(slot)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | %s | status=0x00000000 handle=%d", fn_name, handle);
+        bbios_hle_boot_log(line);
+    }
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_sceNpTrophyCreateContext(
     uint64_t out_ptr, uint64_t rsi, uint64_t rdx,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    if (out_ptr == 0ULL) return 0x80551604ULL;
-    *(int32_t *)(uintptr_t)out_ptr = (int32_t)atomic_fetch_add(&g_net_next_handle, 1U);
+    return trophy_out_handle_common(out_ptr, BBIOS_SUBSYS_LOG_TROPHY_CONTEXT, "sceNpTrophyCreateContext");
+}
+
+static uint64_t hle_sceNpTrophyCreateHandle(
+    uint64_t out_ptr, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    return trophy_out_handle_common(out_ptr, BBIOS_SUBSYS_LOG_TROPHY_HANDLE, "sceNpTrophyCreateHandle");
+}
+
+static uint64_t hle_sceNpTrophyRegisterContext(
+    uint64_t context, uint64_t handle, uint64_t options,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)options; (void)rcx; (void)r8; (void)r9; (void)ctx;
+    if (subsys_should_log_once(BBIOS_SUBSYS_LOG_TROPHY_REGISTER)) {
+        char line[128];
+        snprintf(line, sizeof(line), "HLE | sceNpTrophyRegisterContext | ctx=%d handle=%d status=0x00000000",
+                 (int32_t)context, (int32_t)handle);
+        bbios_hle_boot_log(line);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -1877,15 +2111,23 @@ void bbios_register_subsystem_nids(void) {
     bbios_hle_register_nid("libScePlayGo", "4AAcTU9R3XM", "scePlayGoSetInstallSpeed", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceDiscMap", "lbQKqsERhtE", "sceDiscMapIsRequestOnHDD", hle_sceDiscMapIsRequestOnHDD);
     bbios_hle_register_nid("libSceCommonDialog", "uoUpLGNkygk", "sceCommonDialogInitialize", hle_sceSysmodule_ok);
+    bbios_hle_register_nid("libSceCommonDialog", "BQ3tey0JmQM", "sceCommonDialogIsUsed", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceMsgDialog", "lDqxaY1UbEo", "sceMsgDialogInitialize", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceMsgDialog", "b06Hh0DPEaE", "sceMsgDialogOpen", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceMsgDialog", "6fIC3XKt2k0", "sceMsgDialogUpdateStatus", hle_sceDialogStatusFinished);
+    bbios_hle_register_nid("libSceMsgDialog", "CWVW78Qc3fI", "sceMsgDialogGetStatus", hle_sceDialogStatusFinished);
+    bbios_hle_register_nid("libSceMsgDialog", "Lr8ovHH9l6A", "sceMsgDialogGetResult", hle_sceDialogGetResult);
+    bbios_hle_register_nid("libSceMsgDialog", "HTrcDKlFKuM", "sceMsgDialogClose", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceMsgDialog", "ePw-kqZmelo", "sceMsgDialogTerminate", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceSaveDataDialog", "s9e3+YpRnzw", "sceSaveDataDialogInitialize", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceSaveDataDialog", "4tPhsP6FpDI", "sceSaveDataDialogOpen", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceSaveDataDialog", "KK3Bdg1RWK0", "sceSaveDataDialogUpdateStatus", hle_sceDialogStatusFinished);
+    bbios_hle_register_nid("libSceSaveDataDialog", "ERKzksauAJA", "sceSaveDataDialogGetStatus", hle_sceDialogStatusFinished);
+    bbios_hle_register_nid("libSceSaveDataDialog", "kh8VmE5Wy2s", "sceSaveDataDialogGetSubStatus", hle_sceDialogStatusFinished);
+    bbios_hle_register_nid("libSceSaveDataDialog", "yEiJ-qqr6Cg", "sceSaveDataDialogGetResult", hle_sceDialogGetResult);
+    bbios_hle_register_nid("libSceSaveDataDialog", "fH46Lag88XY", "sceSaveDataDialogClose", hle_sceSysmodule_ok);
     bbios_hle_register_nid("libSceSaveDataDialog", "YuH2FA7azqQ", "sceSaveDataDialogTerminate", hle_sceSysmodule_ok);
-    bbios_hle_register_nid("libSceNpTrophy", "XbkjbobZlCY", "sceNpTrophyCreateContext", hle_sceTrophyOutHandle);
-    bbios_hle_register_nid("libSceNpTrophy", "q7U6tEAQf7c", "sceNpTrophyCreateHandle", hle_sceTrophyOutHandle);
-    bbios_hle_register_nid("libSceNpTrophy", "TJCAxto9SEU", "sceNpTrophyRegisterContext", hle_sceSysmodule_ok);
+    bbios_hle_register_nid("libSceNpTrophy", "XbkjbobZlCY", "sceNpTrophyCreateContext", hle_sceNpTrophyCreateContext);
+    bbios_hle_register_nid("libSceNpTrophy", "q7U6tEAQf7c", "sceNpTrophyCreateHandle", hle_sceNpTrophyCreateHandle);
+    bbios_hle_register_nid("libSceNpTrophy", "TJCAxto9SEU", "sceNpTrophyRegisterContext", hle_sceNpTrophyRegisterContext);
 }
