@@ -46,7 +46,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ### Passo 3 — Compilar o `.ipa` (Codemagic.io ou Mac/Xcode local)
 
 #### Opção A — Build limpa via Codemagic.io (sem shards AOT no Git)
-1. O workflow [`codemagic.yaml`](codemagic.yaml) dispara na branch `alpha/ios-diagnostic`, roda a suíte de testes unitários e gera `Bloodborne-iOS-alpha-unsigned.ipa` (com `BBIOS_NO_AOT_SHARDS=1`, 100% livre de arquivos derivados do jogo).
+1. O workflow [`codemagic.yaml`](codemagic.yaml) dispara na branch `main`, roda a suíte de testes unitários e gera `Bloodborne-iOS-alpha-unsigned.ipa` (com `BBIOS_NO_AOT_SHARDS=1`, 100% livre de arquivos derivados do jogo).
 2. Baixe e instale o `.ipa` no iPhone.
 
 #### Opção B — Build local com AOT no Mac / VM macOS (máxima velocidade)

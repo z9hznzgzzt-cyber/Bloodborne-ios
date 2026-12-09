@@ -2,7 +2,7 @@ name: Build Bloodborne iOS Diagnostic Alpha
 
 on:
   push:
-    branches: [alpha/ios-diagnostic]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

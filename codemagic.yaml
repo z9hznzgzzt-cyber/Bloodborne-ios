@@ -7,7 +7,7 @@ workflows:
       events:
         - push
       branch_patterns:
-        - pattern: alpha/ios-diagnostic
+        - pattern: main
           include: true
           source: true
     scripts:
