@@ -225,7 +225,7 @@ class TestCpuRuntimeStaticConsistency(unittest.TestCase):
         disp = AOT_DISPATCHER_C.read_text(encoding="utf-8")
         cpu_h = BBIOS_CPU_H.read_text(encoding="utf-8")
 
-        self.assertIn("BBIOS_AOT_CACHE_BITS               12U", cpu_h)
+        self.assertIn("BBIOS_AOT_CACHE_BITS               16U", cpu_h)
         self.assertIn("BBIOS_DEFAULT_INDIRECT_STEP_BUDGET 250000U", cpu_h)
         self.assertIn("BBIOS_MAX_INDIRECT_DEPTH           32U", cpu_h)
         self.assertIn("_Thread_local", disp)

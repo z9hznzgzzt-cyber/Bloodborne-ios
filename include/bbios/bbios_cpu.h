@@ -21,9 +21,9 @@ extern "C" {
  *   3. Pure-C17 Zero-JIT Fallback x86-64 Interpreter (`x64_zerojit_interp`, zero PROT_EXEC/MAP_JIT)
  */
 
-#define BBIOS_AOT_CACHE_BITS               12U
-#define BBIOS_AOT_CACHE_SIZE               (1U << BBIOS_AOT_CACHE_BITS) /* 4096-slot direct-mapped cache */
-#define BBIOS_AOT_CACHE_MASK               (BBIOS_AOT_CACHE_SIZE - 1U)  /* 0xFFF */
+#define BBIOS_AOT_CACHE_BITS               16U
+#define BBIOS_AOT_CACHE_SIZE               (1U << BBIOS_AOT_CACHE_BITS) /* 65536-slot direct-mapped cache */
+#define BBIOS_AOT_CACHE_MASK               (BBIOS_AOT_CACHE_SIZE - 1U)  /* 0xFFFF */
 #define BBIOS_DEFAULT_INDIRECT_STEP_BUDGET 250000U
 #define BBIOS_MAX_INDIRECT_DEPTH           32U
 

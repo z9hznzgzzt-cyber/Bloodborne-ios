@@ -717,7 +717,7 @@ uint64_t bbios_thunk_sceKernelOpen(
                                     path_contains(guest_path, "param") ||
                                     path_contains(guest_path, "movie") ||
                                     path_contains(guest_path, "font");
-        if (logged_ok_open < 48U || (is_interesting && logged_ok_open < 96U)) {
+        if (logged_ok_open < 64U || (is_interesting && logged_ok_open < 160U)) {
             ++logged_ok_open;
             char msg[280];
             snprintf(msg, sizeof(msg), "HLE | sceKernelOpen | OK | guest=%s", guest_path);
