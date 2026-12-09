@@ -131,6 +131,9 @@ int bbios_guest_compare(bbios_x64_context_t *parent, uint64_t target, uint64_t a
 }
 
 static void run_guest_context(bbios_x64_context_t *context) {
+    uint64_t loops = 0ULL;
+    uint64_t next_hb_ns = 35000000000ULL;
+    unsigned hb_count = 0U;
     while (context->rip && !atomic_load(&g_stop_guest)) {
         const int result = bbios_cpu_step_or_run(context, 1000);
         if (result != BBIOS_STEP_OK) {
@@ -145,6 +148,21 @@ static void run_guest_context(bbios_x64_context_t *context) {
             puts(line);
             bbios_guest_boot_log(line);
             break;
+        }
+        ++loops;
+        if (hb_count < 4U && (loops & 0x7FU) == 0ULL) {
+            const uint64_t now = log_monotonic_ns();
+            const uint64_t elapsed = now >= g_log_start_ns ? (now - g_log_start_ns) : 0ULL;
+            if (elapsed >= next_hb_ns) {
+                ++hb_count;
+                next_hb_ns = elapsed + 20000000000ULL;
+                const uint64_t base = (uintptr_t)context->guest_image_base;
+                const uint64_t rva = (context->rip >= base) ? (context->rip - base) : context->rip;
+                char hb[160];
+                snprintf(hb, sizeof(hb), "Heartbeat | RVA=0x%llx | loops=%llu",
+                         (unsigned long long)rva, (unsigned long long)loops);
+                bbios_guest_boot_log(hb);
+            }
         }
     }
 }
