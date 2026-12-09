@@ -43,7 +43,32 @@ python -m tools.bbrecomp.cli --eboot external/local_dump/eboot.bin --out-dir gen
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-### Passo 3 — Gerar o `.ipa` via GitHub Actions (`macos-15`)
-1. Suba este projeto para um **repositório privado** na sua conta do GitHub (caso inclua a pasta `generated/aot/` gerada do seu binário; `external/` e `eboot.bin` já estão protegidos no `.gitignore`).
-2. Na aba **Actions**, execute o workflow **"Build Bloodborne iOS (.ipa)"** (`aot_only = ON`).
-3. Baixe e assine o IPA. Depois de instalar e abrir o app, copie a pasta `games` inteira para **Arquivos › No Meu iPhone › Bloodborne iOS**. Na pasta, preserve `eboot.bin`, `sce_sys/param.sfo` e os demais arquivos do dump, incluindo `dvdroot_ps4` se for uma subpasta. A pasta antiga `dvdroot_ps4` no lugar de `games` continua aceita quando contém o executável.
+### Passo 3 — Compilar o `.ipa` (Codemagic.io ou Mac/Xcode local)
+
+#### Opção A — Build limpa via Codemagic.io (sem shards AOT no Git)
+1. O workflow [`codemagic.yaml`](codemagic.yaml) dispara na branch `alpha/ios-diagnostic`, roda a suíte de testes unitários e gera `Bloodborne-iOS-alpha-unsigned.ipa` (com `BBIOS_NO_AOT_SHARDS=1`, 100% livre de arquivos derivados do jogo).
+2. Baixe e instale o `.ipa` no iPhone.
+
+#### Opção B — Build local com AOT no Mac / VM macOS (máxima velocidade)
+1. Gere os shards C17 localmente com `tools/bbrecomp/cli.py` em `generated/aot/` e ajuste `BBIOS_NO_AOT_SHARDS=1` para `BBIOS_HAS_AOT_SHARDS=1` no `project.yml` local (nunca faça commit de `generated/aot/`).
+2. No Terminal do Mac/VM, dentro da pasta do projeto:
+   ```bash
+   xcodegen generate
+   xcodebuild -project BloodborneiOS.xcodeproj -scheme BloodborneiOS \
+     -configuration Release -sdk iphoneos -arch arm64 \
+     -derivedDataPath build-aot CODE_SIGN_IDENTITY="" \
+     CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+   rm -rf Payload Bloodborne-iOS-AOT.ipa
+   mkdir -p Payload
+   cp -R build-aot/Build/Products/Release-iphoneos/BloodborneiOS.app Payload/
+   zip -qr Bloodborne-iOS-AOT.ipa Payload
+   ```
+
+### Passo 4 — Preparar os Arquivos no iPhone
+1. Em **Arquivos › No Meu iPhone › Bloodborne iOS**, copie a pasta `games` inteira (preservando `eboot.bin`, `sce_sys/param.sfo` e `dvdroot_ps4/`).
+2. Gere o cache externo de shaders Metal localmente a partir do seu cache SPIR-V v16:
+   ```powershell
+   python tools/boot_runner/prepare_metal_compute_cache.py <pasta_cache_spv> DiagnosticoMetal
+   ```
+   E copie a pasta `DiagnosticoMetal` (`Compute/` e `Graphics/`) para **Arquivos › No Meu iPhone › Bloodborne iOS**.
+3. Abra o app, toque em **Iniciar Bloodborne** e acompanhe o progresso no overlay de log ao vivo ou compartilhe o `Diagnostico.log`.

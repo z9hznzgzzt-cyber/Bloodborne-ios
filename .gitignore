@@ -1,10 +1,14 @@
 # Build & Xcode artifacts
 build/
+build-alpha/
+build-aot/
 build-ios/
 build-xcode/
 generated/aot/
 Payload/
 *.ipa
+*.zip
+*.log
 *.xcodeproj/
 *.xcworkspace/
 DerivedData/
