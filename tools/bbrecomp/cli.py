@@ -104,6 +104,7 @@ def run_pipeline(
     *,
     max_funcs: int = 600,
     funcs_per_shard: int = 64,
+    seed_rvas: Optional[List[int]] = None,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
     raw_file_size = eboot_path.stat().st_size
@@ -137,10 +138,34 @@ def run_pipeline(
         ctor_slice_rvas = [r for r in all_ctor_rvas if r in func_map]
     else:
         selected_rvas: Set[int] = set()
+        # Priority runtime-profiled seeds (e.g. Heartbeat RVAs from live iOS device)
+        if seed_rvas:
+            sorted_starts = [fn.start_rva for fn in catalog.functions]
+            import bisect
+            resolved_seeds: List[int] = []
+            for raw_rva in seed_rvas:
+                idx = bisect.bisect_right(sorted_starts, raw_rva) - 1
+                if 0 <= idx < len(catalog.functions):
+                    fn_s = catalog.functions[idx]
+                    if fn_s.start_rva <= raw_rva < fn_s.start_rva + max(fn_s.size, 1):
+                        if fn_s.start_rva not in resolved_seeds:
+                            resolved_seeds.append(fn_s.start_rva)
+            if resolved_seeds:
+                seed_budget = max(len(resolved_seeds), int(max_funcs * 0.45))
+                seed_slice = _expand_call_graph_bfs(
+                    image,
+                    func_map,
+                    resolved_seeds,
+                    max_nodes=min(seed_budget, max_funcs),
+                    already_selected=selected_rvas,
+                )
+                selected_rvas.update(seed_slice)
+
         boot_roots = [r for r in (image.entry_rva, dynlib.dt_init_rva, main_rva, dynlib.dt_fini_rva) if r > 0]
-        # Allocate ~60% to `_start` + `_init` + `main()` bootstrap call tree when `.ctors` exist, else 75%
-        main_budget = int(max_funcs * 0.60) if all_ctor_rvas else int(max_funcs * 0.75)
-        main_budget = max(min(64, max_funcs), min(main_budget, max_funcs))
+        # Allocate ~60% of remaining budget to `_start` + `_init` + `main()` bootstrap call tree when `.ctors` exist, else 75%
+        avail_after_seeds = max(0, max_funcs - len(selected_rvas))
+        main_budget = int(avail_after_seeds * 0.60) if all_ctor_rvas else int(avail_after_seeds * 0.75)
+        main_budget = max(min(64, avail_after_seeds), min(main_budget, avail_after_seeds))
 
         main_tree_rvas = _expand_call_graph_bfs(
             image,
@@ -340,13 +365,24 @@ def main() -> int:
         default=64,
         help="Number of C17 functions per emitted aot_shard_XXX.c file",
     )
+    parser.add_argument(
+        "--seed-rvas",
+        type=str,
+        default="",
+        help="Comma-separated hex/int runtime RVAs to prioritize via call-graph BFS",
+    )
     args = parser.parse_args()
+
+    parsed_seeds: Optional[List[int]] = None
+    if args.seed_rvas.strip():
+        parsed_seeds = [int(tok.strip(), 0) for tok in args.seed_rvas.split(",") if tok.strip()]
 
     manifest = run_pipeline(
         args.eboot,
         args.out_dir,
         max_funcs=args.max_funcs,
         funcs_per_shard=args.funcs_per_shard,
+        seed_rvas=parsed_seeds,
     )
     print(json.dumps(manifest["global_constructors"], indent=2))
     print(json.dumps(manifest["aot_lift_summary"], indent=2))
