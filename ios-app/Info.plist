@@ -19,7 +19,7 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2004</string>
+    <string>2005</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <!-- Exposes Documents/games and Documents/saves in the iOS Files app & Finder -->

@@ -221,17 +221,46 @@ struct LiveBootLogOverlayView: View {
     @State private var isExpanded = true
     @State private var elapsedSeconds = 0
     @State private var startDate = Date()
+    @State private var lastProgressCount = 0
+    @State private var lastProgressDate = Date()
+    @State private var readyToCloseHint = false
+    @State private var coloredDrawDetected = false
+
+    private func lineColor(for line: String) -> Color {
+        if line.contains("draw nao-fullscreen") && !line.contains("PS=9837d1c8") && !line.contains("PS=00000000") {
+            return .green
+        }
+        if line.contains("varied_px=") && !line.contains("varied_px=0") {
+            return .green
+        }
+        if line.contains("ENOENT") || line.contains("stopped") || line.contains("excecao") || line.contains("falha") {
+            return .orange
+        }
+        if line.contains("sceKernelOpen | OK") || line.contains("sceNpTrophy") || line.contains("scePlayGo") {
+            return .cyan
+        }
+        if line.contains("Heartbeat") {
+            return .yellow
+        }
+        return .white.opacity(0.85)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.mint)
-                    .scaleEffect(0.75)
-                Text("Carregando · \(elapsedSeconds)s")
+                if readyToCloseHint {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                        .font(.system(size: 13))
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.mint)
+                        .scaleEffect(0.75)
+                }
+                Text(readyToCloseHint ? "Log pronto · \(elapsedSeconds)s" : "Carregando · \(elapsedSeconds)s")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(.mint)
+                    .foregroundColor(readyToCloseHint ? .green : .mint)
                 Spacer()
                 Button(isExpanded ? "Ocultar" : "Log") {
                     isExpanded.toggle()
@@ -243,12 +272,22 @@ struct LiveBootLogOverlayView: View {
                 .background(Capsule().fill(Color.white.opacity(0.18)))
             }
 
+            if coloredDrawDetected {
+                Text("★ Novo draw colorido detectado — aguarde alguns segundos!")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.green)
+            } else if readyToCloseHint {
+                Text("✓ Sem novos eventos há 30s — já pode fechar e compartilhar Diagnostico.log")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.green)
+            }
+
             if isExpanded {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(size: 9.5, weight: .regular, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.9))
+                            .foregroundColor(lineColor(for: line))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -257,23 +296,41 @@ struct LiveBootLogOverlayView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.72)))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.2), lineWidth: 0.8))
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.76)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(readyToCloseHint ? Color.green.opacity(0.55) : Color.white.opacity(0.2), lineWidth: 0.9)
+        )
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .task {
-            startDate = Date()
+            let now = Date()
+            startDate = now
+            lastProgressDate = now
             let logURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Diagnostico.log")
             while !Task.isCancelled {
-                elapsedSeconds = max(0, Int(Date().timeIntervalSince(startDate)))
+                let current = Date()
+                elapsedSeconds = max(0, Int(current.timeIntervalSince(startDate)))
                 if let text = try? String(contentsOf: logURL, encoding: .utf8) {
-                    let recent = text
-                        .split(whereSeparator: \.isNewline)
-                        .suffix(6)
-                        .map(String.init)
-                    if !recent.isEmpty {
-                        lines = recent
+                    let allLines = text.split(whereSeparator: \.isNewline).map(String.init)
+                    if !allLines.isEmpty {
+                        lines = Array(allLines.suffix(6))
+                        let nonCachedCount = allLines.filter { !$0.contains("(cached)") }.count
+                        let hasHeartbeat = allLines.contains { $0.contains("Heartbeat") }
+                        if allLines.contains(where: {
+                            ($0.contains("draw nao-fullscreen") && !$0.contains("PS=9837d1c8") && !$0.contains("PS=00000000")) ||
+                            ($0.contains("varied_px=") && !$0.contains("varied_px=0"))
+                        }) {
+                            coloredDrawDetected = true
+                        }
+                        if nonCachedCount > lastProgressCount {
+                            lastProgressCount = nonCachedCount
+                            lastProgressDate = current
+                            readyToCloseHint = false
+                        } else if elapsedSeconds >= 45 && hasHeartbeat && current.timeIntervalSince(lastProgressDate) >= 30 {
+                            readyToCloseHint = true
+                        }
                     }
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -292,6 +349,7 @@ struct BloodborneApp: App {
     @State private var selectedPreset: HunterGraphicsPreset = .airLow30
     @State private var enableMetalFX = false
     @State private var showTelemetryPill = false
+    @State private var showSettingsSheet = false
     @StateObject private var inputManager = HunterInputManager()
     @StateObject private var telemetryMonitor = RuntimeTelemetryMonitor()
 
@@ -365,69 +423,152 @@ struct BloodborneApp: App {
     }
 
     private var launcherView: some View {
-        NavigationStack {
-            List {
-                Section {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.08, green: 0.05, blue: 0.06), Color.black],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 22) {
+                Spacer()
+
+                VStack(spacing: 8) {
+                    Text("BLOODBORNE")
+                        .font(.system(size: 34, weight: .bold, design: .serif))
+                        .tracking(4)
+                        .foregroundColor(.white)
+                    Text("CUSA03173 · v1.09 · Apple Silicon")
+                        .font(.caption.monospaced())
+                        .foregroundColor(.white.opacity(0.65))
                     ZeroJITBadgeView()
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.07)))
+                        .padding(.top, 6)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
                     switch diagnostics.dumpState {
                     case .ready(let sizeMB, let containerFormat):
                         Label(
-                            String(format: "Pasta %@ pronta · eboot.bin %@ (%.1f MB)",
+                            String(format: "Arquivos OK · %@ · eboot.bin %@ (%.1f MB)",
                                    diagnostics.gameFolderName, containerFormat, sizeMB),
                             systemImage: "checkmark.seal.fill"
                         )
+                        .font(.footnote.weight(.semibold))
                         .foregroundColor(.green)
                     case .encryptedRetailSelfDetected:
                         Label(
-                            "eboot.bin encriptado de varejo (PS4 Retail SELF com segmentos cifrados). Use um dump FSELF v1.09 desencriptado ou ELF64 puro.",
+                            "eboot.bin encriptado de varejo (PS4 Retail SELF). Use um dump FSELF v1.09 desencriptado ou ELF64.",
                             systemImage: "xmark.octagon.fill"
                         )
+                        .font(.footnote)
                         .foregroundColor(.red)
                     case .missingEboot(let path), .missingFolder(let path):
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Label("Dump não encontrado", systemImage: "folder.badge.questionmark")
+                                .font(.footnote.weight(.semibold))
                                 .foregroundColor(.orange)
-                            Text("Copie a pasta games inteira (com eboot.bin e sce_sys) para:\n\(path)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            Text("Copie a pasta games (com eboot.bin e sce_sys) para:\n\(path)")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.65))
                         }
                     case .missingGameMetadata(let path):
-                        Label("Pasta do jogo incompleta. Falta:\n\(path)", systemImage: "folder.badge.questionmark")
-                            .foregroundStyle(.orange)
+                        Label("Pasta incompleta. Falta:\n\(path)", systemImage: "folder.badge.questionmark")
+                            .font(.footnote)
+                            .foregroundColor(.orange)
                     case .invalidBinaryFormat:
                         Label("Formato binário inválido em eboot.bin", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
                             .foregroundColor(.red)
                     }
 
+                    HStack(spacing: 12) {
+                        Label(selectedPreset.resolutionSummary, systemImage: "display")
+                        Spacer()
+                        Label(inputManager.connectedControllerName ?? "Touch HUD", systemImage: "gamecontroller.fill")
+                    }
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.white.opacity(0.65))
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.07)))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.14), lineWidth: 1))
+
+                if let bootError {
+                    Text(bootError)
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                        .multilineTextAlignment(.center)
+                }
+
+                Button {
+                    bootError = nil
+                    isBootingGame = true
+                } label: {
+                    Label("JOGAR", systemImage: "play.fill")
+                        .font(.headline.weight(.bold))
+                        .tracking(2)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.65, green: 0.10, blue: 0.14))
+                .disabled(!canStartGuest)
+
+                HStack(spacing: 12) {
                     Button {
-                        bootError = nil
-                        isBootingGame = true
+                        showSettingsSheet = true
                     } label: {
-                        Label("Iniciar Bloodborne", systemImage: "play.fill")
+                        Label("Configurações", systemImage: "slider.horizontal.3")
+                            .font(.footnote.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .font(.headline)
+                            .padding(.vertical, 10)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canStartGuest)
+                    .buttonStyle(.bordered)
+                    .tint(.white)
 
-                    Button("Atualizar Verificação de Arquivos") {
+                    Button {
                         diagnostics = GameDumpValidator.inspectEnvironment()
+                    } label: {
+                        Label("Revalidar", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
                     }
-
-                    if let bootError {
-                        Text(bootError)
-                            .foregroundStyle(.red)
-                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
 
                     let log = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                         .appendingPathComponent("Diagnostico.log")
                     if FileManager.default.fileExists(atPath: log.path) {
-                        ShareLink("Compartilhar Diagnostico.log", item: log)
+                        ShareLink(item: log) {
+                            Label("Log", systemImage: "square.and.arrow.up")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.mint)
                     }
-                } header: {
-                    Text("Bloodborne (CUSA03173 v1.09)")
                 }
 
+                Spacer()
+            }
+            .padding(.horizontal, 24)
+        }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showSettingsSheet) {
+            settingsSheet
+        }
+    }
+
+    private var settingsSheet: some View {
+        NavigationStack {
+            List {
                 Section("Gráficos — iPhone Air (2736×1260 ProMotion 120Hz)") {
                     Picker("Preset Gráfico", selection: $selectedPreset) {
                         ForEach(HunterGraphicsPreset.allCases) { preset in
@@ -473,7 +614,12 @@ struct BloodborneApp: App {
                     )
                 }
             }
-            .navigationTitle("Bloodborne iOS")
+            .navigationTitle("Configurações")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fechar") { showSettingsSheet = false }
+                }
+            }
         }
     }
 }
