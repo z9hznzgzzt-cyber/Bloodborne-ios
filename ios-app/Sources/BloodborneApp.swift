@@ -216,6 +216,72 @@ struct CompactTelemetryPillView: View {
     }
 }
 
+struct LiveBootLogOverlayView: View {
+    @State private var lines: [String] = ["Iniciando Bloodborne..."]
+    @State private var isExpanded = true
+    @State private var elapsedSeconds = 0
+    @State private var startDate = Date()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(.mint)
+                    .scaleEffect(0.75)
+                Text("Carregando · \(elapsedSeconds)s")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(.mint)
+                Spacer()
+                Button(isExpanded ? "Ocultar" : "Log") {
+                    isExpanded.toggle()
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.white.opacity(0.18)))
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 9.5, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.72)))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.2), lineWidth: 0.8))
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .task {
+            startDate = Date()
+            let logURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Diagnostico.log")
+            while !Task.isCancelled {
+                elapsedSeconds = max(0, Int(Date().timeIntervalSince(startDate)))
+                if let text = try? String(contentsOf: logURL, encoding: .utf8) {
+                    let recent = text
+                        .split(whereSeparator: \.isNewline)
+                        .suffix(6)
+                        .map(String.init)
+                    if !recent.isEmpty {
+                        lines = recent
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+}
+
 @main
 struct BloodborneApp: App {
     @State private var diagnostics = GameDumpValidator.inspectEnvironment()
@@ -241,6 +307,9 @@ struct BloodborneApp: App {
                             .padding(.top, 6)
                             .allowsHitTesting(false)
                     }
+
+                    LiveBootLogOverlayView()
+                        .padding(.top, showTelemetryPill ? 34 : 6)
 
                     if inputManager.showTouchOverlay {
                         HunterTouchOverlayView(input: inputManager)
