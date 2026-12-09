@@ -1,4 +1,5 @@
 #import "bbios/bbios_gpu_metal.h"
+#include "bbios/bbgpu_ios_bridge.h"
 #include "bbios/bbios_guest_boot.h"
 #include "bbios/bbios_hle.h"
 #include "bbios/bbios_live_compute_metal.h"
@@ -1156,6 +1157,27 @@ extern "C" void bbios_gpu_present_frame(void) {
     }
 }
 
+#if defined(BBIOS_HAS_BBGPU_MOLTENVK)
+static int execute_bbgpu_moltenvk_submission(
+    uint32_t                        count,
+    const void *const              *dcb_ptrs,
+    const uint32_t                 *dcb_sizes_bytes,
+    const void *const              *ccb_ptrs,
+    const uint32_t                 *ccb_sizes_bytes,
+    const bbios_gnm_flip_request_t *flip_req
+) {
+    const bool     has_flip     = (flip_req != nullptr && flip_req->has_flip);
+    const uint32_t video_handle = has_flip ? flip_req->video_handle : 0u;
+    const int32_t  buffer_index = has_flip ? flip_req->buffer_index : -1;
+    const uint32_t flip_mode    = has_flip ? flip_req->flip_mode : 0u;
+    const int64_t  flip_arg     = has_flip ? flip_req->flip_arg : 0;
+    return bbios_bbgpu_ios_submit_gnm(
+        count, dcb_ptrs, dcb_sizes_bytes, ccb_ptrs, ccb_sizes_bytes,
+        has_flip, video_handle, buffer_index, flip_mode, flip_arg
+    );
+}
+#endif
+
 extern "C" void bbios_gpu_start_live_graphics(const char *documents) {
     if (!documents) return;
     @autoreleasepool {
@@ -1171,6 +1193,25 @@ extern "C" void bbios_gpu_start_live_graphics(const char *documents) {
         memset(g_gfx_logged_unhandled_op, 0, sizeof(g_gfx_logged_unhandled_op));
         g_gfx_last_frame_hash = 0ULL;
         g_gfx_last_frame_valid = false;
+#if defined(BBIOS_HAS_BBGPU_MOLTENVK)
+        {
+            std::lock_guard<std::mutex> gpuLock(g_gpu_mutex);
+            if (g_gpu.metalLayer) {
+                const float scale = (float)g_gpu.metalLayer.contentsScale;
+                if (bbios_bbgpu_ios_init(
+                        (__bridge void *)g_gpu.metalLayer,
+                        documents,
+                        g_gpu.config.output_width,
+                        g_gpu.config.output_height,
+                        scale > 0.0f ? scale : 2.0f) == 0 &&
+                    bbios_bbgpu_ios_is_active()) {
+                    bbios_hle_set_graphics_submit_handler(execute_bbgpu_moltenvk_submission);
+                    bbios_guest_boot_log("MoltenVK/bbgpu | executor shadPS4+MoltenVK ligado ao HLE grafico");
+                    return;
+                }
+            }
+        }
+#endif
         bbios_hle_set_graphics_submit_handler(execute_graphics_submission);
         bbios_guest_boot_log("Metal GFX | executor ligado ao HLE grafico");
     }
@@ -1180,6 +1221,7 @@ extern "C" void bbios_gpu_shutdown(void) {
     {
         std::lock_guard<std::mutex> gfxLock(g_gfx_mutex);
         bbios_hle_set_graphics_submit_handler(nullptr);
+        bbios_bbgpu_ios_shutdown();
         BBIOS_MM_RELEASE(g_gfx_fs_pipeline);
         BBIOS_MM_RELEASE(g_gfx_present_pipeline);
         BBIOS_MM_RELEASE(g_gfx_sampler);

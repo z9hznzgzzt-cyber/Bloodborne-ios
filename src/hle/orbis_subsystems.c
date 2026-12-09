@@ -1,6 +1,7 @@
 #include "orbis_hle_internal.h"
 #if defined(BBIOS_HAS_METAL_BACKEND)
 #include "bbios/bbios_gpu_metal.h"
+#include "bbios/bbgpu_ios_bridge.h"
 #endif
 
 #include <stdatomic.h>
@@ -1375,6 +1376,12 @@ static uint64_t hle_sceGnmDingDong(
     uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+#if defined(BBIOS_HAS_BBGPU_MOLTENVK)
+    if (bbios_bbgpu_ios_is_active()) {
+        (void)bbios_bbgpu_ios_ding_dong((uint32_t)queue, (uint32_t)next);
+        return BBIOS_ORBIS_OK;
+    }
+#endif
     const bbios_gnm_compute_notify_fn notify = atomic_load(&g_compute_notify);
     bbios_gnm_compute_queue_t mapped;
     if (notify && bbios_hle_get_compute_queue((uint32_t)queue, &mapped) &&

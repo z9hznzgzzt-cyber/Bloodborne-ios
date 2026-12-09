@@ -192,7 +192,11 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
     atomic_store(&g_next_log_thread_id, 0U);
     t_log_thread_id = 0U;
     atomic_store(&g_log_ready, true);
-    bbios_guest_boot_log("Inicio do diagnostico | CPU Zero-JIT | Build 2006");
+#if defined(BBIOS_HAS_BBGPU_MOLTENVK)
+    bbios_guest_boot_log("Inicio do diagnostico | CPU Zero-JIT | GPU MoltenVK/shadPS4 | Build 2007");
+#else
+    bbios_guest_boot_log("Inicio do diagnostico | CPU Zero-JIT | GPU Metal | Build 2007");
+#endif
     if (bbios_memory_init(direct_bytes, flexible_bytes) != 0) {
         bbios_guest_boot_log("Falha na inicializacao da memoria");
         atomic_store(&g_log_ready, false);
