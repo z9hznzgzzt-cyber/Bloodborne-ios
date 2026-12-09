@@ -82,9 +82,5 @@ Para compilar com o backend completo de tradução GNM → SPIR-V → MoltenVK/M
 
 ### Passo 4 — Preparar os Arquivos no iPhone
 1. Em **Arquivos › No Meu iPhone › Bloodborne iOS**, copie a pasta `games` inteira (preservando `eboot.bin`, `sce_sys/param.sfo` e `dvdroot_ps4/`).
-2. Gere o cache externo de shaders Metal localmente a partir do seu cache SPIR-V v16:
-   ```powershell
-   python tools/boot_runner/prepare_metal_compute_cache.py <pasta_cache_spv> DiagnosticoMetal
-   ```
-   E copie a pasta `DiagnosticoMetal` (`Compute/` e `Graphics/`) para **Arquivos › No Meu iPhone › Bloodborne iOS**.
-3. Abra o app, toque em **JOGAR** e acompanhe o progresso no overlay de log ao vivo ou compartilhe o `Diagnostico.log`.
+2. Abra o app, toque em **JOGAR** e acompanhe o progresso no overlay de log ao vivo ou compartilhe o `Diagnostico.log`.
+*(No Caminho B, todos os shaders GCN são traduzidos automaticamente em tempo real via `shadPS4 shader_recompiler` → SPIR-V → `MoltenVK` → Metal, sem necessidade de pasta manual de shaders `.metal`.)*

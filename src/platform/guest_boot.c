@@ -1,7 +1,7 @@
 #include "bbios/bbios_guest_boot.h"
 #include "bbios/bbios_hle.h"
 #if defined(BBIOS_HAS_METAL_BACKEND)
-#include "bbios/bbios_live_compute_metal.h"
+#include "bbios/bbios_gpu_metal.h"
 #endif
 
 #include <stdatomic.h>
@@ -253,7 +253,7 @@ int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t 
     bbios_hle_set_guest_compar_runner(bbios_guest_compare);
     bbios_hle_set_guest_thread_runner(run_guest_context);
 #if defined(BBIOS_HAS_METAL_BACKEND)
-    bbios_gpu_start_live_compute(documents);
+    bbios_gpu_start_live_graphics(documents);
 #endif
     bbios_aot_telemetry_t telemetry;
     bbios_cpu_get_telemetry(&telemetry);
