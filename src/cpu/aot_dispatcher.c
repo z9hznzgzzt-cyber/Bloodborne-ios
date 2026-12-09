@@ -64,6 +64,39 @@ static _Thread_local uint32_t               tls_indirect_depth = 0U;
 static _Thread_local uint64_t               tls_rip_ring[BBIOS_RIP_RING_SIZE];
 static _Thread_local uint32_t               tls_rip_ring_head = 0U;
 static _Thread_local uint32_t               tls_rip_ring_count = 0U;
+static _Thread_local uint64_t               tls_tel_direct_dispatches = 0ULL;
+static _Thread_local uint64_t               tls_tel_indirect_cache_hits = 0ULL;
+static _Thread_local uint64_t               tls_tel_interp_insts = 0ULL;
+static _Thread_local uint64_t               tls_tel_hle_calls = 0ULL;
+
+#define BBIOS_TLS_TEL_FLUSH_MASK 0xFFFULL
+
+static inline void tel_bump(_Atomic uint64_t *global_cnt, uint64_t *tls_cnt) {
+    uint64_t v = ++(*tls_cnt);
+    if ((v & BBIOS_TLS_TEL_FLUSH_MASK) == 0ULL) {
+        atomic_fetch_add_explicit(global_cnt, BBIOS_TLS_TEL_FLUSH_MASK + 1ULL, memory_order_relaxed);
+        *tls_cnt = 0ULL;
+    }
+}
+
+static inline void tel_flush_tls_to_global(void) {
+    if (tls_tel_direct_dispatches) {
+        atomic_fetch_add_explicit(&g_tel_direct_dispatches, tls_tel_direct_dispatches, memory_order_relaxed);
+        tls_tel_direct_dispatches = 0ULL;
+    }
+    if (tls_tel_indirect_cache_hits) {
+        atomic_fetch_add_explicit(&g_tel_indirect_cache_hits, tls_tel_indirect_cache_hits, memory_order_relaxed);
+        tls_tel_indirect_cache_hits = 0ULL;
+    }
+    if (tls_tel_interp_insts) {
+        atomic_fetch_add_explicit(&g_tel_interp_insts, tls_tel_interp_insts, memory_order_relaxed);
+        tls_tel_interp_insts = 0ULL;
+    }
+    if (tls_tel_hle_calls) {
+        atomic_fetch_add_explicit(&g_tel_hle_calls, tls_tel_hle_calls, memory_order_relaxed);
+        tls_tel_hle_calls = 0ULL;
+    }
+}
 
 static inline void aot_lock_acquire(void) {
     while (atomic_flag_test_and_set_explicit(&g_aot_reg_lock, memory_order_acquire)) {
@@ -192,7 +225,7 @@ static bbios_aot_fn_t lookup_aot_internal(
             if (out_cache_hit != NULL) {
                 *out_cache_hit = true;
             }
-            atomic_fetch_add_explicit(&g_tel_indirect_cache_hits, 1ULL, memory_order_relaxed);
+            tel_bump(&g_tel_indirect_cache_hits, &tls_tel_indirect_cache_hits);
         } else if (out_cache_hit != NULL) {
             *out_cache_hit = false;
         }
@@ -246,6 +279,10 @@ void bbios_aot_dispatcher_reset(void) {
     atomic_store_explicit(&g_tel_indirect_cache_hits, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&g_tel_interp_insts, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&g_tel_hle_calls, 0ULL, memory_order_relaxed);
+    tls_tel_direct_dispatches = 0ULL;
+    tls_tel_indirect_cache_hits = 0ULL;
+    tls_tel_interp_insts = 0ULL;
+    tls_tel_hle_calls = 0ULL;
 
     atomic_fetch_add_explicit(&g_aot_generation, 1ULL, memory_order_release);
     aot_lock_release();
@@ -353,7 +390,7 @@ bool bbios_aot_try_dispatch(bbios_x64_context_t *ctx) {
         return false;
     }
     bbios_cpu_record_rip_trace(ctx->rip);
-    atomic_fetch_add_explicit(&g_tel_direct_dispatches, 1ULL, memory_order_relaxed);
+    tel_bump(&g_tel_direct_dispatches, &tls_tel_direct_dispatches);
     fn(ctx);
     return true;
 }
@@ -415,7 +452,7 @@ void bbios_aot_indirect_call(
 
         /* 1. Orbis HLE NID trampoline intercept */
         if (bbios_hle_try_dispatch(ctx)) {
-            atomic_fetch_add_explicit(&g_tel_hle_calls, 1ULL, memory_order_relaxed);
+            tel_bump(&g_tel_hle_calls, &tls_tel_hle_calls);
             if (return_rip == 0ULL && (caller_entry_rsp == 0ULL || ctx->rsp > caller_entry_rsp)) {
                 break;
             }
@@ -430,7 +467,7 @@ void bbios_aot_indirect_call(
         if (fn != NULL) {
             bbios_cpu_record_rip_trace(dispatch_rip);
             if (!cache_hit) {
-                atomic_fetch_add_explicit(&g_tel_direct_dispatches, 1ULL, memory_order_relaxed);
+                tel_bump(&g_tel_direct_dispatches, &tls_tel_direct_dispatches);
             }
             fn(ctx);
 
@@ -530,6 +567,7 @@ void bbios_cpu_get_telemetry(bbios_aot_telemetry_t *out) {
     if (out == NULL) {
         return;
     }
+    tel_flush_tls_to_global();
     out->aot_registered_funcs    = atomic_load_explicit(&g_tel_registered_funcs, memory_order_relaxed);
     out->aot_direct_dispatches   = atomic_load_explicit(&g_tel_direct_dispatches, memory_order_relaxed);
     out->aot_indirect_cache_hits = atomic_load_explicit(&g_tel_indirect_cache_hits, memory_order_relaxed);
@@ -538,11 +576,11 @@ void bbios_cpu_get_telemetry(bbios_aot_telemetry_t *out) {
 }
 
 void bbios_cpu_record_interp_inst(void) {
-    atomic_fetch_add_explicit(&g_tel_interp_insts, 1ULL, memory_order_relaxed);
+    tel_bump(&g_tel_interp_insts, &tls_tel_interp_insts);
 }
 
 void bbios_cpu_record_hle_call(void) {
-    atomic_fetch_add_explicit(&g_tel_hle_calls, 1ULL, memory_order_relaxed);
+    tel_bump(&g_tel_hle_calls, &tls_tel_hle_calls);
 }
 
 void bbios_cpu_record_rip_trace(uint64_t rip) {
