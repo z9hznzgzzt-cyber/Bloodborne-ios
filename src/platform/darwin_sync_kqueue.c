@@ -11,6 +11,9 @@
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifndef EINTR
+#define EINTR 4
+#endif
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -19,6 +22,12 @@
 #include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
+#endif
+#if !defined(_WIN32) && defined(__has_include)
+#if __has_include(<sched.h>)
+#include <sched.h>
+#define BBIOS_HAS_SCHED_YIELD 1
+#endif
 #endif
 
 /*
@@ -131,8 +140,11 @@ typedef struct bbios_guest_thread {
 #if defined(_WIN32)
 static INIT_ONCE            g_table_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION     g_table_lock;
+static CONDITION_VARIABLE   g_once_cv;
 #else
 static pthread_mutex_t      g_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t       g_once_cv;
+static bool                 g_once_cv_ready = false;
 #endif
 
 static bbios_equeue_entry_t g_equeues[BBIOS_MAX_EQUEUES];
@@ -149,6 +161,7 @@ static _Thread_local uint64_t t_pthread_key_values[BBIOS_MAX_PTHREAD_KEYS];
 static BOOL CALLBACK init_table_lock_win32(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_table_lock);
+    InitializeConditionVariable(&g_once_cv);
     return TRUE;
 }
 static void table_lock(void) {
@@ -555,7 +568,10 @@ uint64_t bbios_thunk_sceKernelWaitEqueue(
         ts_ptr = &ts;
     }
 
-    int n = kevent(eq->kq_fd, NULL, 0, host_evs, cap, ts_ptr);
+    int n;
+    do {
+        n = kevent(eq->kq_fd, NULL, 0, host_evs, cap, ts_ptr);
+    } while (n < 0 && errno == EINTR);
     if (n < 0) {
         if (guest_out_num) *guest_out_num = 0;
         return BBIOS_ORBIS_ERROR_EINVAL;
@@ -885,6 +901,12 @@ static bbios_cond_entry_t *get_or_lazy_init_cond(uint64_t cond_ptr) {
     }
 
     table_lock();
+    h = *slot_val;
+    if (h >= BBIOS_COND_HANDLE_BASE && (h - BBIOS_COND_HANDLE_BASE) < BBIOS_MAX_SYNC_OBJECTS &&
+        g_conds[h - BBIOS_COND_HANDLE_BASE].in_use) {
+        table_unlock();
+        return &g_conds[h - BBIOS_COND_HANDLE_BASE];
+    }
     for (int i = 0; i < BBIOS_MAX_SYNC_OBJECTS; ++i) {
         if (!g_conds[i].in_use) {
 #if defined(_WIN32)
@@ -1091,6 +1113,12 @@ static bbios_rwlock_entry_t *get_or_lazy_init_rwlock(uint64_t rw_ptr) {
     }
 
     table_lock();
+    h = *slot_val;
+    if (h >= BBIOS_RWLOCK_HANDLE_BASE && (h - BBIOS_RWLOCK_HANDLE_BASE) < BBIOS_MAX_SYNC_OBJECTS &&
+        g_rwlocks[h - BBIOS_RWLOCK_HANDLE_BASE].in_use) {
+        table_unlock();
+        return &g_rwlocks[h - BBIOS_RWLOCK_HANDLE_BASE];
+    }
     for (int i = 0; i < BBIOS_MAX_SYNC_OBJECTS; ++i) {
         if (!g_rwlocks[i].in_use) {
 #if defined(_WIN32)
@@ -1263,7 +1291,25 @@ static unsigned __stdcall guest_thread_bootstrap_win32(void *arg) {
         runner(&gt->ctx);
     }
     gt->exit_value = gt->ctx.rax;
-    gt->finished   = true;
+    table_lock();
+    gt->finished = true;
+    if (gt->detached) {
+        void    *stack_base = gt->guest_stack_base;
+        size_t   stack_size = gt->guest_stack_size;
+        uint64_t tls_base   = gt->tls_fs_base;
+        HANDLE   os_h       = gt->os_thread;
+        gt->guest_stack_base = NULL;
+        gt->guest_stack_size = 0;
+        gt->tls_fs_base      = 0;
+        gt->os_thread        = NULL;
+        gt->in_use           = false;
+        table_unlock();
+        if (stack_base) bbios_unmap_memory(stack_base, stack_size);
+        if (tls_base) bbios_free_guest_tls_block(tls_base);
+        if (os_h) CloseHandle(os_h);
+        return 0;
+    }
+    table_unlock();
     return 0;
 }
 #else
@@ -1280,7 +1326,22 @@ static void *guest_thread_bootstrap_posix(void *arg) {
         runner(&gt->ctx);
     }
     gt->exit_value = gt->ctx.rax;
-    gt->finished   = true;
+    table_lock();
+    gt->finished = true;
+    if (gt->detached) {
+        void    *stack_base = gt->guest_stack_base;
+        size_t   stack_size = gt->guest_stack_size;
+        uint64_t tls_base   = gt->tls_fs_base;
+        gt->guest_stack_base = NULL;
+        gt->guest_stack_size = 0;
+        gt->tls_fs_base      = 0;
+        gt->in_use           = false;
+        table_unlock();
+        if (stack_base) bbios_unmap_memory(stack_base, stack_size);
+        if (tls_base) bbios_free_guest_tls_block(tls_base);
+        return NULL;
+    }
+    table_unlock();
     return NULL;
 }
 #endif
@@ -1397,31 +1458,53 @@ uint64_t bbios_thunk_scePthreadJoin(
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (thread_handle < BBIOS_THREAD_HANDLE_BASE) return BBIOS_ORBIS_ERROR_ESRCH;
     uint64_t idx = thread_handle - BBIOS_THREAD_HANDLE_BASE;
-    if (idx >= BBIOS_MAX_GUEST_THREADS || !g_threads[idx].in_use) {
+    if (idx >= BBIOS_MAX_GUEST_THREADS) {
         return BBIOS_ORBIS_ERROR_ESRCH;
     }
 
+    table_lock();
     bbios_guest_thread_t *gt = &g_threads[idx];
+    if (!gt->in_use || gt->detached) {
+        table_unlock();
+        return BBIOS_ORBIS_ERROR_ESRCH;
+    }
 #if defined(_WIN32)
-    WaitForSingleObject(gt->os_thread, INFINITE);
-    CloseHandle(gt->os_thread);
+    HANDLE os_th = gt->os_thread;
 #else
-    pthread_join(gt->os_thread, NULL);
+    pthread_t os_th = gt->os_thread;
+#endif
+    table_unlock();
+
+#if defined(_WIN32)
+    WaitForSingleObject(os_th, INFINITE);
+    CloseHandle(os_th);
+#else
+    pthread_join(os_th, NULL);
 #endif
 
-    if (out_val_ptr != 0) {
-        *(uint64_t *)(uintptr_t)out_val_ptr = gt->exit_value;
-    }
-
     table_lock();
-    if (gt->guest_stack_base) {
-        bbios_unmap_memory(gt->guest_stack_base, gt->guest_stack_size);
-    }
-    if (gt->tls_fs_base) {
-        bbios_free_guest_tls_block(gt->tls_fs_base);
-    }
-    gt->in_use = false;
+    uint64_t exit_val   = gt->exit_value;
+    void    *stack_base = gt->guest_stack_base;
+    size_t   stack_size = gt->guest_stack_size;
+    uint64_t tls_base   = gt->tls_fs_base;
+    gt->guest_stack_base = NULL;
+    gt->guest_stack_size = 0;
+    gt->tls_fs_base      = 0;
+#if defined(_WIN32)
+    gt->os_thread        = NULL;
+#endif
+    gt->in_use           = false;
     table_unlock();
+
+    if (out_val_ptr != 0) {
+        *(uint64_t *)(uintptr_t)out_val_ptr = exit_val;
+    }
+    if (stack_base) {
+        bbios_unmap_memory(stack_base, stack_size);
+    }
+    if (tls_base) {
+        bbios_free_guest_tls_block(tls_base);
+    }
     return BBIOS_ORBIS_OK;
 }
 
@@ -1432,13 +1515,45 @@ uint64_t bbios_thunk_scePthreadDetach(
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (thread_handle < BBIOS_THREAD_HANDLE_BASE) return BBIOS_ORBIS_ERROR_ESRCH;
     uint64_t idx = thread_handle - BBIOS_THREAD_HANDLE_BASE;
-    if (idx >= BBIOS_MAX_GUEST_THREADS || !g_threads[idx].in_use) {
+    if (idx >= BBIOS_MAX_GUEST_THREADS) {
         return BBIOS_ORBIS_ERROR_ESRCH;
     }
-    g_threads[idx].detached = true;
+
+    table_lock();
+    bbios_guest_thread_t *gt = &g_threads[idx];
+    if (!gt->in_use) {
+        table_unlock();
+        return BBIOS_ORBIS_ERROR_ESRCH;
+    }
+    if (gt->detached) {
+        table_unlock();
+        return BBIOS_ORBIS_ERROR_EINVAL;
+    }
+    gt->detached = true;
 #if !defined(_WIN32)
-    pthread_detach(g_threads[idx].os_thread);
+    pthread_detach(gt->os_thread);
 #endif
+    if (gt->finished) {
+        void    *stack_base = gt->guest_stack_base;
+        size_t   stack_size = gt->guest_stack_size;
+        uint64_t tls_base   = gt->tls_fs_base;
+#if defined(_WIN32)
+        HANDLE   os_h       = gt->os_thread;
+        gt->os_thread       = NULL;
+#endif
+        gt->guest_stack_base = NULL;
+        gt->guest_stack_size = 0;
+        gt->tls_fs_base      = 0;
+        gt->in_use           = false;
+        table_unlock();
+        if (stack_base) bbios_unmap_memory(stack_base, stack_size);
+        if (tls_base) bbios_free_guest_tls_block(tls_base);
+#if defined(_WIN32)
+        if (os_h) CloseHandle(os_h);
+#endif
+        return BBIOS_ORBIS_OK;
+    }
+    table_unlock();
     return BBIOS_ORBIS_OK;
 }
 
@@ -1558,13 +1673,31 @@ static uint64_t hle_scePthreadOnce(
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9;
     if (once_ptr == 0 || init_rip == 0) return BBIOS_ORBIS_ERROR_EINVAL;
-    table_lock();
     int32_t *state = (int32_t *)(uintptr_t)once_ptr;
-    bool need_run = (*state == 0);
-    if (need_run) *state = 1;
+
+    table_lock();
+#if !defined(_WIN32)
+    if (!g_once_cv_ready) {
+        pthread_cond_init(&g_once_cv, NULL);
+        g_once_cv_ready = true;
+    }
+#endif
+    while (*state == 1) {
+#if defined(_WIN32)
+        SleepConditionVariableCS(&g_once_cv, &g_table_lock, INFINITE);
+#else
+        pthread_cond_wait(&g_once_cv, &g_table_lock);
+#endif
+    }
+    if (*state == 2) {
+        table_unlock();
+        return BBIOS_ORBIS_OK;
+    }
+    *state = 1;
     table_unlock();
+
     bbios_guest_thread_runner_fn_t runner = bbios_hle_get_guest_thread_runner();
-    if (need_run && ctx && runner && ctx->rsp >= 512ULL) {
+    if (ctx && runner && ctx->rsp >= 512ULL) {
         bbios_x64_context_t sub = *ctx;
         uint64_t ret_slot = ((ctx->rsp - 256ULL) & ~15ULL) - 8ULL;
         *(uint64_t *)(uintptr_t)ret_slot = 0ULL;
@@ -1573,6 +1706,35 @@ static uint64_t hle_scePthreadOnce(
         sub.trap_reason = 0U;
         runner(&sub);
     }
+
+    table_lock();
+    *state = 2;
+#if defined(_WIN32)
+    WakeAllConditionVariable(&g_once_cv);
+#else
+    pthread_cond_broadcast(&g_once_cv);
+#endif
+    table_unlock();
+    return BBIOS_ORBIS_OK;
+}
+
+static uint64_t hle_scePthreadYield(
+    uint64_t rdi, uint64_t rsi, uint64_t rdx,
+    uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
+) {
+    (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
+#if defined(_WIN32)
+#if defined(WINBASEAPI)
+    SwitchToThread();
+#else
+    Sleep(0);
+#endif
+#elif defined(BBIOS_HAS_SCHED_YIELD)
+    sched_yield();
+#else
+    struct timespec ts = { 0, 0 };
+    nanosleep(&ts, NULL);
+#endif
     return BBIOS_ORBIS_OK;
 }
 
@@ -1619,7 +1781,7 @@ void bbios_register_darwin_sync_nids(void) {
     bbios_hle_register_nid("libkernel", "bt3CTBKmGyI", "scePthreadSetaffinity", hle_pthread_attr_noop);
     bbios_hle_register_nid("libkernel", "1tKyG7RlMJo", "scePthreadGetprio", hle_pthread_getprio_stub);
     bbios_hle_register_nid("libkernel", "W0Hpm2X0uPE", "scePthreadSetprio", hle_pthread_attr_noop);
-    bbios_hle_register_nid("libkernel", "T72hz6ffq08", "scePthreadYield", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "T72hz6ffq08", "scePthreadYield", hle_scePthreadYield);
     bbios_hle_register_nid("libkernel", "GBUY7ywdULE", "scePthreadRename", hle_pthread_attr_noop);
 
     bbios_hle_register_nid("libkernel", "F8bUHwAG284", "scePthreadMutexattrInit", bbios_thunk_scePthreadMutexattrInit);
@@ -1677,7 +1839,7 @@ void bbios_register_darwin_sync_nids(void) {
     bbios_hle_register_nid("libkernel", "QcteRwbsnV0", "usleep", bbios_thunk_sceKernelUsleep);
     bbios_hle_register_nid("libkernel", "0wu33hunNdE", "sleep", hle_posix_sleep);
     bbios_hle_register_nid("libkernel", "yS8U2TGCe1A", "nanosleep", bbios_thunk_sceKernelNanosleep);
-    bbios_hle_register_nid("libkernel", "6XG4B33N09g", "sched_yield", hle_pthread_attr_noop);
+    bbios_hle_register_nid("libkernel", "6XG4B33N09g", "sched_yield", hle_scePthreadYield);
     bbios_hle_register_nid("libkernel", "3PtV6p3QNX4", "scePthreadEqual", hle_scePthreadEqual);
     bbios_hle_register_nid("libkernel", "14bOACANTBo", "scePthreadOnce", hle_scePthreadOnce);
     bbios_hle_register_nid("libkernel", "geDaqgH9lTg", "scePthreadKeyCreate", hle_scePthreadKeyCreate);

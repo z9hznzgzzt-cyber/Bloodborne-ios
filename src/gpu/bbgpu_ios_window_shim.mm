@@ -28,6 +28,36 @@ void *g_ios_metal_layer = nullptr;
 uint32_t g_ios_layer_width = 1920;
 uint32_t g_ios_layer_height = 1080;
 float g_ios_layer_scale = 2.0f;
+std::atomic<u32> g_ios_refresh_hz{60u};
+
+u32 query_ios_display_refresh_hz_main_thread(CAMetalLayer *layer) {
+    NSInteger max_fps = 60;
+    if (layer && [layer.delegate isKindOfClass:[UIView class]]) {
+        UIView *view = static_cast<UIView *>(layer.delegate);
+        UIScreen *screen = view.window.windowScene.screen;
+        if (screen) {
+            max_fps = screen.maximumFramesPerSecond;
+        }
+    }
+    if (max_fps <= 60) {
+        NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
+        for (UIScene *scene in scenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
+            UIWindowScene *windowScene = static_cast<UIWindowScene *>(scene);
+            if (windowScene.activationState == UISceneActivationStateForegroundActive &&
+                windowScene.screen) {
+                max_fps = windowScene.screen.maximumFramesPerSecond;
+                break;
+            }
+            if (windowScene.screen && windowScene.screen.maximumFramesPerSecond > max_fps) {
+                max_fps = windowScene.screen.maximumFramesPerSecond;
+            }
+        }
+    }
+    return std::max<u32>(static_cast<u32>(max_fps), 60u);
+}
 
 } // namespace
 
@@ -35,6 +65,11 @@ extern "C" void bbios_bbgpu_ios_set_metal_layer(void *ca_metal_layer_bridged,
                                                 uint32_t width,
                                                 uint32_t height,
                                                 float contents_scale) {
+    if ([NSThread isMainThread]) {
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)ca_metal_layer_bridged;
+        g_ios_refresh_hz.store(query_ios_display_refresh_hz_main_thread(layer),
+                               std::memory_order_relaxed);
+    }
     std::scoped_lock lock{g_ios_layer_mutex};
     g_ios_metal_layer = ca_metal_layer_bridged;
     if (width > 0) {
@@ -49,20 +84,7 @@ extern "C" void bbios_bbgpu_ios_set_metal_layer(void *ca_metal_layer_bridged,
 }
 
 u32 BbDisplayRefreshHz() {
-    static const u32 hz = []() -> u32 {
-        NSInteger max_fps = 60;
-        if ([NSThread isMainThread]) {
-            max_fps = [UIScreen mainScreen].maximumFramesPerSecond;
-        } else {
-            __block NSInteger captured = 60;
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                captured = [UIScreen mainScreen].maximumFramesPerSecond;
-            });
-            max_fps = captured;
-        }
-        return std::max<u32>(static_cast<u32>(max_fps), 60u);
-    }();
-    return hz;
+    return g_ios_refresh_hz.load(std::memory_order_relaxed);
 }
 
 namespace Frontend {

@@ -79,14 +79,12 @@ final class RuntimeTelemetryMonitor: NSObject, ObservableObject {
         stop()
         measuredFPS = Double(targetFPS)
         let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick(_:)))
-        if #available(iOS 15.0, *) {
-            // Works with CADisableMinimumFrameDurationOnPhone=true in Info.plist for 40Hz/60Hz/120Hz ProMotion
-            link.preferredFrameRateRange = CAFrameRateRange(
-                minimum: 30,
-                maximum: 120,
-                preferred: Float(targetFPS)
-            )
-        }
+        // Works with CADisableMinimumFrameDurationOnPhone=true in Info.plist for 40Hz/60Hz/120Hz ProMotion
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: 30,
+            maximum: 120,
+            preferred: Float(targetFPS)
+        )
         link.add(to: .main, forMode: .common)
         displayLink = link
         refreshMemoryStats()
@@ -143,7 +141,7 @@ struct MetalViewportRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MetalHostUIView {
         let view = MetalHostUIView()
-        view.contentScaleFactor = UIScreen.main.nativeScale
+        view.contentScaleFactor = view.window?.windowScene?.screen.nativeScale ?? 3.0
 
         var cfg = bbios_gpu_config_t(
             internal_width: preset.internalWidth,
@@ -160,11 +158,18 @@ struct MetalViewportRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: MetalHostUIView, context: Context) {
+        let scale = uiView.window?.windowScene?.screen.nativeScale ?? 3.0
+        if uiView.contentScaleFactor != scale {
+            uiView.contentScaleFactor = scale
+        }
         let bounds = uiView.bounds
-        let scale = uiView.contentScaleFactor
         if bounds.width > 0 && bounds.height > 0 {
             bbios_gpu_resize(UInt32(bounds.width * scale), UInt32(bounds.height * scale))
         }
+    }
+
+    static func dismantleUIView(_ uiView: MetalHostUIView, coordinator: ()) {
+        bbios_gpu_shutdown()
     }
 }
 
@@ -217,14 +222,72 @@ struct CompactTelemetryPillView: View {
 }
 
 struct LiveBootLogOverlayView: View {
+    private static let tailReadBytes: UInt64 = 24 * 1024
+
+    private struct LogTailSnapshot: Sendable {
+        let recentLines: [String]
+        let fileSize: UInt64
+        let hasHeartbeat: Bool
+        let coloredDrawDetected: Bool
+        let progressSignature: String
+        let lastLineIsNonCached: Bool
+    }
+
     @State private var lines: [String] = ["Iniciando Bloodborne..."]
     @State private var isExpanded = true
     @State private var elapsedSeconds = 0
     @State private var startDate = Date()
-    @State private var lastProgressCount = 0
+    @State private var lastProgressSignature = ""
+    @State private var lastFileSize: UInt64 = 0
     @State private var lastProgressDate = Date()
     @State private var readyToCloseHint = false
     @State private var coloredDrawDetected = false
+
+    private static func readLogTail(from url: URL) -> LogTailSnapshot? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        guard let fileSize = try? handle.seekToEnd(), fileSize > 0 else {
+            return nil
+        }
+
+        let startOffset: UInt64 = fileSize > tailReadBytes ? (fileSize - tailReadBytes) : 0
+        guard (try? handle.seek(toFileOffset: startOffset)) != nil,
+              let data = try? handle.readToEnd(),
+              !data.isEmpty else {
+            return nil
+        }
+
+        var text = String(decoding: data, as: UTF8.self)
+        if startOffset > 0, let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+
+        let tailLines = text.split(whereSeparator: \.isNewline).map(String.init)
+        guard !tailLines.isEmpty else {
+            return nil
+        }
+
+        let nonCachedLines = tailLines.filter { !$0.contains("(cached)") }
+        let hasHeartbeat = tailLines.contains { $0.contains("Heartbeat") }
+        let hasColoredDraw = tailLines.contains {
+            ($0.contains("draw nao-fullscreen") && !$0.contains("PS=9837d1c8") && !$0.contains("PS=00000000")) ||
+            ($0.contains("varied_px=") && !$0.contains("varied_px=0"))
+        }
+        let progressSignature = nonCachedLines.suffix(3).joined(separator: "\n")
+        let lastLineIsNonCached = !(tailLines.last?.contains("(cached)") ?? true)
+
+        return LogTailSnapshot(
+            recentLines: Array(tailLines.suffix(6)),
+            fileSize: fileSize,
+            hasHeartbeat: hasHeartbeat,
+            coloredDrawDetected: hasColoredDraw,
+            progressSignature: progressSignature,
+            lastLineIsNonCached: lastLineIsNonCached
+        )
+    }
 
     private func lineColor(for line: String) -> Color {
         if line.contains("draw nao-fullscreen") && !line.contains("PS=9837d1c8") && !line.contains("PS=00000000") {
@@ -312,25 +375,24 @@ struct LiveBootLogOverlayView: View {
             while !Task.isCancelled {
                 let current = Date()
                 elapsedSeconds = max(0, Int(current.timeIntervalSince(startDate)))
-                if let text = try? String(contentsOf: logURL, encoding: .utf8) {
-                    let allLines = text.split(whereSeparator: \.isNewline).map(String.init)
-                    if !allLines.isEmpty {
-                        lines = Array(allLines.suffix(6))
-                        let nonCachedCount = allLines.filter { !$0.contains("(cached)") }.count
-                        let hasHeartbeat = allLines.contains { $0.contains("Heartbeat") }
-                        if allLines.contains(where: {
-                            ($0.contains("draw nao-fullscreen") && !$0.contains("PS=9837d1c8") && !$0.contains("PS=00000000")) ||
-                            ($0.contains("varied_px=") && !$0.contains("varied_px=0"))
-                        }) {
-                            coloredDrawDetected = true
-                        }
-                        if nonCachedCount > lastProgressCount {
-                            lastProgressCount = nonCachedCount
-                            lastProgressDate = current
-                            readyToCloseHint = false
-                        } else if elapsedSeconds >= 45 && hasHeartbeat && current.timeIntervalSince(lastProgressDate) >= 30 {
-                            readyToCloseHint = true
-                        }
+                let snapshot = await Task.detached(priority: .utility) {
+                    Self.readLogTail(from: logURL)
+                }.value
+                if let snapshot {
+                    lines = snapshot.recentLines
+                    if snapshot.coloredDrawDetected {
+                        coloredDrawDetected = true
+                    }
+                    let signatureChanged = !snapshot.progressSignature.isEmpty &&
+                        snapshot.progressSignature != lastProgressSignature
+                    let grewWithNonCached = snapshot.fileSize > lastFileSize && snapshot.lastLineIsNonCached
+                    lastFileSize = snapshot.fileSize
+                    if signatureChanged || grewWithNonCached {
+                        lastProgressSignature = snapshot.progressSignature
+                        lastProgressDate = current
+                        readyToCloseHint = false
+                    } else if elapsedSeconds >= 45 && snapshot.hasHeartbeat && current.timeIntervalSince(lastProgressDate) >= 30 {
+                        readyToCloseHint = true
                     }
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)

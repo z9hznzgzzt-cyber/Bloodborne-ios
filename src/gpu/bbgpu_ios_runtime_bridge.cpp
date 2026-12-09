@@ -16,9 +16,12 @@
 #include "bbgpu.h"
 #include "bbios/bbios_guest_boot.h"
 #include "bbios/bbios_memory.h"
+#include "bbport_settings.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/rdtsc.h"
+#include "common/thread.h"
+#include "core/libraries/gnmdriver/gnmdriver.h"
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
 #include "core/memory.h"
@@ -45,18 +48,6 @@
 Frontend::WindowSDL *g_window = nullptr;
 
 extern std::unique_ptr<AmdGpu::Liverpool> liverpool;
-
-namespace Libraries::GnmDriver {
-void RegisterLib(Core::Loader::SymbolsResolver *sym);
-s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, void *dcb_gpu_addrs[], u32 *dcb_sizes_in_bytes,
-                                            void *ccb_gpu_addrs[], u32 *ccb_sizes_in_bytes);
-s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, void *dcb_gpu_addrs[],
-                                                   u32 *dcb_sizes_in_bytes, void *ccb_gpu_addrs[],
-                                                   u32 *ccb_sizes_in_bytes, s32 video_out_handle,
-                                                   s32 display_buffer_index, s32 flip_mode,
-                                                   s64 flip_arg);
-s32 PS4_SYSV_ABI sceGnmDingDong(u32 ring_id, u32 next_offs_dw);
-} // namespace Libraries::GnmDriver
 
 namespace Libraries::VideoOut {
 void RegisterLib(Core::Loader::SymbolsResolver *sym);
@@ -226,8 +217,49 @@ s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
 int *PS4_SYSV_ABI __Error() { return runtime_errno(); }
 
 boost::asio::io_context io_context;
-void KernelSignalRequest() {}
-void StartKernelService() {}
+static std::mutex m_asio_req;
+static std::condition_variable_any cv_asio_req;
+static std::atomic<u32> asio_requests{0};
+static std::jthread service_thread;
+
+void KernelSignalRequest() {
+    std::unique_lock lock{m_asio_req};
+    ++asio_requests;
+    cv_asio_req.notify_one();
+}
+
+static void KernelServiceThread(std::stop_token stoken) {
+    Common::SetCurrentThreadName("bb:kernel_service");
+    while (!stoken.stop_requested()) {
+        {
+            std::unique_lock lock{m_asio_req};
+            cv_asio_req.wait(lock, stoken, [] { return asio_requests.load() != 0; });
+        }
+        if (stoken.stop_requested()) {
+            break;
+        }
+        io_context.run();
+        io_context.restart();
+        asio_requests.store(0);
+    }
+}
+
+void StartKernelService() {
+    if (!service_thread.joinable()) {
+        service_thread = std::jthread{KernelServiceThread};
+    }
+}
+
+static void StopKernelService() {
+    if (service_thread.joinable()) {
+        service_thread.request_stop();
+        io_context.stop();
+        cv_asio_req.notify_all();
+        service_thread.join();
+        io_context.restart();
+        asio_requests.store(0);
+    }
+}
 } // namespace Libraries::Kernel
 
 namespace VideoCore {
@@ -263,6 +295,8 @@ extern "C" int bbios_bbgpu_ios_init(void *ca_metal_layer_bridged,
         setenv("BB_GPU_USER_DIR", user_dir, 0);
     }
 
+    BbSettings::Load();
+
     bbios_bbgpu_ios_set_metal_layer(ca_metal_layer_bridged, width, height, contents_scale);
 
     BbGpuConfig cfg{};
@@ -279,6 +313,8 @@ extern "C" int bbios_bbgpu_ios_init(void *ca_metal_layer_bridged,
     if (!g_window) {
         g_window = new Frontend::WindowSDL(cfg.width, cfg.height, cfg.title);
     }
+
+    Libraries::Kernel::StartKernelService();
 
     Core::Loader::SymbolsResolver resolver;
     Libraries::GnmDriver::RegisterLib(&resolver);
@@ -322,25 +358,35 @@ extern "C" int bbios_bbgpu_ios_submit_gnm(uint32_t count,
         return -1;
     }
 
-    void *dcbs[16]{};
-    void *ccbs[16]{};
     u32 dszs[16]{};
     u32 cszs[16]{};
     const u32 n = std::min<u32>(count, 16u);
-    for (u32 i = 0; i < n; ++i) {
-        dcbs[i] = const_cast<void *>(dcb_ptrs[i]);
-        dszs[i] = dcb_sizes_bytes[i];
-        ccbs[i] = (ccb_ptrs && ccb_ptrs[i]) ? const_cast<void *>(ccb_ptrs[i]) : nullptr;
-        cszs[i] = ccb_sizes_bytes ? ccb_sizes_bytes[i] : 0u;
-    }
 
     s32 rc = 0;
     if (has_flip) {
+        u32 *dcbs[16]{};
+        u32 *ccbs[16]{};
+        for (u32 i = 0; i < n; ++i) {
+            dcbs[i] = const_cast<u32 *>(static_cast<const u32 *>(dcb_ptrs[i]));
+            dszs[i] = dcb_sizes_bytes[i];
+            ccbs[i] = (ccb_ptrs && ccb_ptrs[i])
+                          ? const_cast<u32 *>(static_cast<const u32 *>(ccb_ptrs[i]))
+                          : nullptr;
+            cszs[i] = ccb_sizes_bytes ? ccb_sizes_bytes[i] : 0u;
+        }
         rc = Libraries::GnmDriver::sceGnmSubmitAndFlipCommandBuffers(
             n, dcbs, dszs, ccbs, cszs,
-            static_cast<s32>(video_handle), buffer_index,
-            static_cast<s32>(flip_mode), flip_arg);
+            video_handle, static_cast<u32>(buffer_index),
+            flip_mode, flip_arg);
     } else {
+        const u32 *dcbs[16]{};
+        const u32 *ccbs[16]{};
+        for (u32 i = 0; i < n; ++i) {
+            dcbs[i] = static_cast<const u32 *>(dcb_ptrs[i]);
+            dszs[i] = dcb_sizes_bytes[i];
+            ccbs[i] = (ccb_ptrs && ccb_ptrs[i]) ? static_cast<const u32 *>(ccb_ptrs[i]) : nullptr;
+            cszs[i] = ccb_sizes_bytes ? ccb_sizes_bytes[i] : 0u;
+        }
         rc = Libraries::GnmDriver::sceGnmSubmitCommandBuffers(n, dcbs, dszs, ccbs, cszs);
     }
     return (rc == 0) ? 1 : -1;
@@ -350,12 +396,14 @@ extern "C" int bbios_bbgpu_ios_ding_dong(uint32_t ring_id, uint32_t next_offs_dw
     if (!g_bbgpu_active.load(std::memory_order_acquire)) {
         return -1;
     }
-    return static_cast<int>(Libraries::GnmDriver::sceGnmDingDong(ring_id, next_offs_dw));
+    Libraries::GnmDriver::sceGnmDingDong(ring_id, next_offs_dw);
+    return 0;
 }
 
 extern "C" void bbios_bbgpu_ios_shutdown(void) {
     std::scoped_lock lock{g_bbgpu_mutex};
     g_bbgpu_active.store(false, std::memory_order_release);
+    Libraries::Kernel::StopKernelService();
     delete g_window;
     g_window = nullptr;
     g_symbols.clear();

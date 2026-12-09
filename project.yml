@@ -27,6 +27,10 @@ targets:
         optional: true
       - path: src/cpu
       - path: src/gpu
+        excludes:
+          # Path B only (MoltenVK + libbbgpu_ios.a); keep bbgpu_ios_runtime_bridge.cpp for #else stubs
+          - bbgpu_ios_window_shim.mm
+          - bbgpu_ios_stubs.cpp
       - path: generated/aot
         optional: true
     settings:

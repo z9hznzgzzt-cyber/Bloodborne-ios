@@ -31,7 +31,6 @@ ROBIN_MAP_TAG="${ROBIN_MAP_TAG:-v1.3.0}"
 VMA_TAG="${VMA_TAG:-v3.2.1}"
 XXHASH_TAG="${XXHASH_TAG:-v0.8.3}"
 ZYDIS_TAG="${ZYDIS_TAG:-v4.1.1}"
-BOOST_VERSION="${BOOST_VERSION:-1.86.0}"
 
 echo "=== [1/6] Checking macOS / Xcode / CMake toolchain ==="
 for tool in git cmake ninja xcodebuild xcrun python3 curl tar; do
@@ -64,8 +63,11 @@ MVK_DIR="${DEPS_DIR}/MoltenVK"
 if [ ! -d "${MVK_DIR}/MoltenVK.xcframework" ]; then
   echo "  Downloading MoltenVK ${MOLTENVK_VERSION}..."
   mkdir -p "${MVK_DIR}"
-  MVK_TAR="${DEPS_DIR}/MoltenVK-macos.tar"
-  curl -fL "https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-macos.tar" -o "${MVK_TAR}"
+  MVK_TAR="${DEPS_DIR}/MoltenVK.tar"
+  if ! curl -fL "https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-all.tar" -o "${MVK_TAR}"; then
+    echo "  MoltenVK-all.tar unavailable for ${MOLTENVK_VERSION}, falling back to MoltenVK-macos.tar..."
+    curl -fL "https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-macos.tar" -o "${MVK_TAR}"
+  fi
   tar -xf "${MVK_TAR}" -C "${MVK_DIR}"
   # Normalize path so MoltenVK.xcframework is directly under external/ios-deps/MoltenVK/
   FOUND_XCFW="$(find "${MVK_DIR}" -maxdepth 4 -type d -name 'MoltenVK.xcframework' | head -n 1)"
@@ -144,4 +146,4 @@ ls -lh "${BUILD_DIR}/libbbgpu_ios.a"
 echo ""
 echo "Next step: generate Xcode project with Path B (MoltenVK + bbgpu) enabled:"
 echo "  xcodegen generate --spec project_bbgpu_ios.yml"
-echo "  xcodebuild -project BloodborneiOS.xcodeproj -scheme BloodborneiOS -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build"
+echo '  xcodebuild -project BloodborneiOS.xcodeproj -scheme BloodborneiOS -configuration Release -sdk iphoneos -arch arm64 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build'

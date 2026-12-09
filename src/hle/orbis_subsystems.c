@@ -1,6 +1,8 @@
 #include "orbis_hle_internal.h"
 #if defined(BBIOS_HAS_METAL_BACKEND)
 #include "bbios/bbios_gpu_metal.h"
+#endif
+#if defined(BBIOS_HAS_BBGPU_MOLTENVK)
 #include "bbios/bbgpu_ios_bridge.h"
 #endif
 
@@ -133,7 +135,7 @@ static bool               g_splash_hidden       = false;
 static bool               g_savedata_mounted    = false;
 static atomic_bool        g_user_login_pending  = true;
 static atomic_uint        g_net_next_handle     = 1U;
-static int32_t            g_net_errno_slot      = 0;
+static _Thread_local int32_t g_net_errno_slot   = 0;
 static atomic_flag        g_compute_queue_lock  = ATOMIC_FLAG_INIT;
 static bbios_gnm_compute_queue_t g_compute_queues[64];
 static _Atomic(bbios_gnm_compute_notify_fn) g_compute_notify;
@@ -1673,6 +1675,10 @@ static uint64_t submit_gnm_common(
 #if defined(BBIOS_HAS_METAL_BACKEND)
     if (!handler) {
         exec_rc = bbios_gpu_submit_gnm_command_buffers((uint32_t)count, dcbs, dszs, ccbs, cszs);
+    }
+#else
+    if (!handler) {
+        exec_rc = 1;
     }
 #endif
     if (exec_rc < 0) {

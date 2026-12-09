@@ -88,6 +88,7 @@ void     bbios_memory_shutdown(void);
 
 bool     bbios_memory_is_12gb_class_device(void);
 void    *bbios_memory_get_direct_base(void);
+bool     bbios_mem_is_mapped(uint64_t address, size_t size);
 
 void    *bbios_map_direct_memory(uint64_t guest_offset, size_t size, int prot_flags);
 void    *bbios_map_flexible_memory(void *addr_hint, size_t size, int prot_flags);

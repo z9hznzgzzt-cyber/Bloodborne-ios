@@ -94,6 +94,17 @@ typedef struct bbios_fd_entry {
 static bbios_dmem_range_t g_dmem_ranges[BBIOS_MAX_DMEM_RANGES];
 static bbios_fd_entry_t   g_fds[BBIOS_MAX_ORBIS_FDS];
 
+typedef struct bbios_sema_entry {
+    bool    in_use;
+    int32_t count;
+    int32_t max_count;
+    unsigned waiters;
+} bbios_sema_entry_t;
+
+#define BBIOS_MAX_SEMAS        128
+#define BBIOS_SEMA_HANDLE_BASE 0x56000000ULL
+static bbios_sema_entry_t g_semas[BBIOS_MAX_SEMAS];
+
 typedef struct bbios_guest_mapping {
     uint64_t begin;
     uint64_t end;
@@ -154,6 +165,7 @@ static uint64_t align_up_u64(uint64_t val, uint64_t align) {
 void bbios_libkernel_reset(void) {
     kern_lock();
     memset(g_dmem_ranges, 0, sizeof(g_dmem_ranges));
+    memset(g_semas, 0, sizeof(g_semas));
     while (g_guest_mappings) {
         bbios_guest_mapping_t *mapping = g_guest_mappings;
         g_guest_mappings = mapping->next;
@@ -759,15 +771,18 @@ uint64_t bbios_thunk_sceKernelRead(
 ) {
     (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (buf_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    kern_lock();
     bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
-    if (!ent || ent->is_directory || ent->host_fd < 0) return BBIOS_ORBIS_ERROR_EBADF;
+    int hfd = (ent && !ent->is_directory) ? ent->host_fd : -1;
+    kern_unlock();
+    if (hfd < 0) return BBIOS_ORBIS_ERROR_EBADF;
 
 #if defined(_WIN32)
     unsigned int chunk = (nbytes > 0x7FFFFFFFULL) ? 0x7FFFFFFFU : (unsigned int)nbytes;
-    int got = _read(ent->host_fd, (void *)(uintptr_t)buf_ptr, chunk);
+    int got = _read(hfd, (void *)(uintptr_t)buf_ptr, chunk);
     return (got >= 0) ? (uint64_t)got : BBIOS_ORBIS_ERROR_EBADF;
 #else
-    ssize_t got = read(ent->host_fd, (void *)(uintptr_t)buf_ptr, (size_t)nbytes);
+    ssize_t got = read(hfd, (void *)(uintptr_t)buf_ptr, (size_t)nbytes);
     return (got >= 0) ? (uint64_t)got : BBIOS_ORBIS_ERROR_EBADF;
 #endif
 }
@@ -778,11 +793,13 @@ uint64_t bbios_thunk_sceKernelPread(
 ) {
     (void)r8; (void)r9; (void)ctx;
     if (buf_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
-    bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
-    if (!ent || ent->is_directory || ent->host_fd < 0) return BBIOS_ORBIS_ERROR_EBADF;
-
 #if defined(_WIN32)
     kern_lock();
+    bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
+    if (!ent || ent->is_directory || ent->host_fd < 0) {
+        kern_unlock();
+        return BBIOS_ORBIS_ERROR_EBADF;
+    }
     __int64 saved = _lseeki64(ent->host_fd, 0, SEEK_CUR);
     int got = -1;
     if (_lseeki64(ent->host_fd, (__int64)offset, SEEK_SET) >= 0) {
@@ -793,7 +810,12 @@ uint64_t bbios_thunk_sceKernelPread(
     kern_unlock();
     return (got >= 0) ? (uint64_t)got : BBIOS_ORBIS_ERROR_EBADF;
 #else
-    ssize_t got = pread(ent->host_fd, (void *)(uintptr_t)buf_ptr, (size_t)nbytes, (off_t)offset);
+    kern_lock();
+    bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
+    int hfd = (ent && !ent->is_directory) ? ent->host_fd : -1;
+    kern_unlock();
+    if (hfd < 0) return BBIOS_ORBIS_ERROR_EBADF;
+    ssize_t got = pread(hfd, (void *)(uintptr_t)buf_ptr, (size_t)nbytes, (off_t)offset);
     return (got >= 0) ? (uint64_t)got : BBIOS_ORBIS_ERROR_EBADF;
 #endif
 }
@@ -808,15 +830,18 @@ uint64_t bbios_thunk_sceKernelWrite(
         size_t written = fwrite((const void *)(uintptr_t)buf_ptr, 1, (size_t)nbytes, (fd == 2) ? stderr : stdout);
         return (uint64_t)written;
     }
+    kern_lock();
     bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
-    if (!ent || ent->is_directory || ent->host_fd < 0) return BBIOS_ORBIS_ERROR_EBADF;
+    int hfd = (ent && !ent->is_directory) ? ent->host_fd : -1;
+    kern_unlock();
+    if (hfd < 0) return BBIOS_ORBIS_ERROR_EBADF;
 
 #if defined(_WIN32)
     unsigned int chunk = (nbytes > 0x7FFFFFFFULL) ? 0x7FFFFFFFU : (unsigned int)nbytes;
-    int put = _write(ent->host_fd, (const void *)(uintptr_t)buf_ptr, chunk);
+    int put = _write(hfd, (const void *)(uintptr_t)buf_ptr, chunk);
     return (put >= 0) ? (uint64_t)put : BBIOS_ORBIS_ERROR_EBADF;
 #else
-    ssize_t put = write(ent->host_fd, (const void *)(uintptr_t)buf_ptr, (size_t)nbytes);
+    ssize_t put = write(hfd, (const void *)(uintptr_t)buf_ptr, (size_t)nbytes);
     return (put >= 0) ? (uint64_t)put : BBIOS_ORBIS_ERROR_EBADF;
 #endif
 }
@@ -826,8 +851,11 @@ uint64_t bbios_thunk_sceKernelLseek(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rcx; (void)r8; (void)r9; (void)ctx;
+    kern_lock();
     bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
-    if (!ent || ent->is_directory || ent->host_fd < 0) return BBIOS_ORBIS_ERROR_EBADF;
+    int hfd = (ent && !ent->is_directory) ? ent->host_fd : -1;
+    kern_unlock();
+    if (hfd < 0) return BBIOS_ORBIS_ERROR_EBADF;
 
     int host_whence = SEEK_SET;
     if (whence == 1) host_whence = SEEK_CUR;
@@ -835,10 +863,10 @@ uint64_t bbios_thunk_sceKernelLseek(
     else if (whence != 0) return BBIOS_ORBIS_ERROR_EINVAL;
 
 #if defined(_WIN32)
-    __int64 pos = _lseeki64(ent->host_fd, (__int64)(int64_t)offset, host_whence);
+    __int64 pos = _lseeki64(hfd, (__int64)(int64_t)offset, host_whence);
     return (pos >= 0) ? (uint64_t)pos : BBIOS_ORBIS_ERROR_EINVAL;
 #else
-    off_t pos = lseek(ent->host_fd, (off_t)(int64_t)offset, host_whence);
+    off_t pos = lseek(hfd, (off_t)(int64_t)offset, host_whence);
     return (pos >= 0) ? (uint64_t)pos : BBIOS_ORBIS_ERROR_EINVAL;
 #endif
 }
@@ -904,28 +932,24 @@ uint64_t bbios_thunk_sceKernelFstat(
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (sb_ptr == 0) return BBIOS_ORBIS_ERROR_EINVAL;
+    char host_path[1024];
+    kern_lock();
     bbios_fd_entry_t *ent = lookup_orbis_fd((int32_t)fd);
-    if (!ent) return BBIOS_ORBIS_ERROR_EBADF;
+    if (!ent) {
+        kern_unlock();
+        return BBIOS_ORBIS_ERROR_EBADF;
+    }
+    snprintf(host_path, sizeof(host_path), "%s", ent->host_path);
+    kern_unlock();
 
     bbios_orbis_stat_t *guest_sb = (bbios_orbis_stat_t *)(uintptr_t)sb_ptr;
-    if (stat_host_path(ent->host_path, guest_sb) != 0) {
+    if (stat_host_path(host_path, guest_sb) != 0) {
         return BBIOS_ORBIS_ERROR_EBADF;
     }
     return BBIOS_ORBIS_OK;
 }
 
-static int32_t g_orbis_errno_slot = 0;
-
-typedef struct bbios_sema_entry {
-    bool    in_use;
-    int32_t count;
-    int32_t max_count;
-    unsigned waiters;
-} bbios_sema_entry_t;
-
-#define BBIOS_MAX_SEMAS        128
-#define BBIOS_SEMA_HANDLE_BASE 0x56000000ULL
-static bbios_sema_entry_t g_semas[BBIOS_MAX_SEMAS];
+static _Thread_local int32_t g_orbis_errno_slot = 0;
 
 static void wake_sema_waiters(void) {
 #if defined(_WIN32)

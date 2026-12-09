@@ -1,14 +1,25 @@
 #include "bbios/bbios_cpu.h"
 #include "bbios/bbios_hle.h"
+#include "bbios/bbios_memory.h"
 
 #include <stdatomic.h>
 #include <string.h>
+
+#if defined(__APPLE__)
+extern bool bbios_mem_is_mapped(uint64_t address, size_t size) __attribute__((weak_import));
+#elif defined(_MSC_VER)
+bool bbios_mem_is_mapped_default(uint64_t address, size_t size);
+bool bbios_mem_is_mapped_default(uint64_t address, size_t size) {
+    return address >= 0x1000ULL && size > 0U && address <= UINT64_MAX - (uint64_t)size;
+}
+#pragma comment(linker, "/alternatename:bbios_mem_is_mapped=bbios_mem_is_mapped_default")
+#endif
 
 /*
  * ARM64 Static AOT Function Dispatcher & Trap Diagnostics for Bloodborne-iOS (100% Zero-JIT).
  *
  * Hot path:
- *   1. Lock-free per-thread 4096-slot direct-mapped cache indexed by `(rva >> 2) & 0xFFF`.
+ *   1. Lock-free per-thread 65536-slot direct-mapped cache indexed by `(rva >> 2) & 0xFFFF`.
  *   2. Cold-miss fallback: O(log N) binary search across sorted `bbios_aot_func_entry_t`
  *      tables emitted from `eboot.bin`'s PT_GNU_EH_FRAME FDE catalog, plus dynamic entries.
  *   3. Nested sub-frame execution loop inside `bbios_aot_indirect_call` so any mix of
@@ -217,7 +228,7 @@ static bbios_aot_fn_t lookup_aot_internal(
 
     uint64_t rva = compute_guest_rva(ctx, target_rip);
     size_t cache_idx = (size_t)((rva >> 2U) & BBIOS_AOT_CACHE_MASK);
-    uint64_t cur_gen = atomic_load_explicit(&g_aot_generation, memory_order_relaxed);
+    uint64_t cur_gen = atomic_load_explicit(&g_aot_generation, memory_order_acquire);
 
     bbios_aot_cache_slot_t *slot = &tls_aot_cache[cache_idx];
     if (slot->generation == cur_gen && slot->tag_rva == rva) {
@@ -236,6 +247,8 @@ static bbios_aot_fn_t lookup_aot_internal(
         *out_cache_hit = false;
     }
 
+    aot_lock_acquire();
+    cur_gen = atomic_load_explicit(&g_aot_generation, memory_order_acquire);
     bbios_aot_fn_t found = NULL;
 
     /* 1. Search static AOT shards in reverse registration order (latest override wins) */
@@ -256,6 +269,7 @@ static bbios_aot_fn_t lookup_aot_internal(
             found = bsearch_dynamic_entries(BBIOS_EBOOT_DEFAULT_BASE + rva);
         }
     }
+    aot_lock_release();
 
     /* Cache both positive hits and negative misses to avoid O(log N) bsearch per interp inst */
     slot->tag_rva    = rva;
@@ -513,6 +527,9 @@ void bbios_aot_indirect_call(
     }
 
     tls_indirect_depth--;
+    if (tls_indirect_depth == 0U) {
+        tel_flush_tls_to_global();
+    }
 }
 
 void bbios_aot_syscall_or_hle(bbios_x64_context_t *ctx) {
@@ -603,10 +620,21 @@ void bbios_cpu_record_trap(const bbios_x64_context_t *ctx, uint32_t trap_reason)
     if (ctx != NULL) {
         snap.trap_rip = ctx->rip;
         snap.trap_rva = compute_guest_rva(ctx, ctx->rip);
-        if (ctx->rip >= 0x1000ULL) {
+        bool mapped = false;
+#if defined(__APPLE__)
+        if (bbios_mem_is_mapped != NULL) {
+            mapped = bbios_mem_is_mapped(ctx->rip, sizeof(snap.insn_bytes));
+        } else {
+            mapped = (ctx->rip >= 0x1000ULL && ctx->rip <= UINT64_MAX - sizeof(snap.insn_bytes));
+        }
+#else
+        mapped = bbios_mem_is_mapped(ctx->rip, sizeof(snap.insn_bytes));
+#endif
+        if (mapped) {
             memcpy(snap.insn_bytes, (const void *)(uintptr_t)ctx->rip, sizeof(snap.insn_bytes));
         }
     }
+    tel_flush_tls_to_global();
 
     uint32_t n = (tls_rip_ring_count > BBIOS_RIP_RING_SIZE)
         ? BBIOS_RIP_RING_SIZE

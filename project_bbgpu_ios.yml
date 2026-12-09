@@ -31,6 +31,7 @@ targets:
           # Compiled inside libbbgpu_ios.a by cmake/CMakeLists.txt
           - bbgpu_ios_window_shim.mm
           - bbgpu_ios_runtime_bridge.cpp
+          - bbgpu_ios_stubs.cpp
       - path: generated/aot
         optional: true
     settings:
@@ -68,14 +69,18 @@ targets:
           - "BBIOS_AOT_ONLY=1"
           - "BBIOS_ENABLE_JIT=0"
           - "BBIOS_FORCE_AOT_ONLY=1"
+          # Padrão sem shards AOT no repositório; troque para BBIOS_HAS_AOT_SHARDS=1
+          # localmente quando generated/aot/ contiver os shards gerados pelo bbrecomp.
+          - "BBIOS_NO_AOT_SHARDS=1"
           - "BBIOS_ENABLE_METALFX=1"
           - "BBIOS_HAS_METAL_BACKEND=1"
           - "BBIOS_HAS_VULKAN_HEADERS=1"
           - "BBIOS_HAS_BBGPU_MOLTENVK=1"
           - "VK_USE_PLATFORM_METAL_EXT=1"
     dependencies:
+      # O MoltenVK.xcframework distribuído pelo Khronos é estático (.a) e não deve ser embutido.
       - framework: external/ios-deps/MoltenVK/MoltenVK.xcframework
-        embed: true
+        embed: false
       - sdk: Metal.framework
       - sdk: MetalFX.framework
         weak: true

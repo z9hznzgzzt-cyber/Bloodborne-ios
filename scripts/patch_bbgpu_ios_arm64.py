@@ -18,6 +18,17 @@ import pathlib
 import sys
 
 
+PAUSE_MACRO_BLOCK = (
+    "#ifndef BBIOS_CPU_PAUSE\n"
+    "#if defined(__aarch64__) || defined(_M_ARM64)\n"
+    '#define BBIOS_CPU_PAUSE() asm volatile("yield")\n'
+    "#else\n"
+    "#define BBIOS_CPU_PAUSE() __builtin_ia32_pause()\n"
+    "#endif\n"
+    "#endif\n"
+)
+
+
 def patch_file(path: pathlib.Path, old: str, new: str, label: str, applied: list[str]) -> None:
     if not path.exists():
         return
@@ -25,20 +36,70 @@ def patch_file(path: pathlib.Path, old: str, new: str, label: str, applied: list
     if new in text:
         return
     if old not in text:
-        print(f"[patch_upstream_gpu] skip (pattern not found): {label} ({path.name})")
+        print(f"[patch_bbgpu_ios_arm64] skip (pattern not found): {label} ({path.name})")
         return
     path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+    applied.append(f"{label} -> {path.name}")
+
+
+def patch_all_occurrences(
+    path: pathlib.Path, old: str, new: str, label: str, applied: list[str]
+) -> None:
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if old not in text:
+        return
+    path.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
+    applied.append(f"{label} -> {path.name}")
+
+
+def ensure_pause_macro(path: pathlib.Path, anchor: str, label: str, applied: list[str]) -> None:
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if "BBIOS_CPU_PAUSE" in text:
+        return
+    if "__builtin_ia32_pause()" not in text:
+        return
+    if anchor in text:
+        text = text.replace(anchor, anchor + "\n" + PAUSE_MACRO_BLOCK, 1)
+    else:
+        text = PAUSE_MACRO_BLOCK + text
+    text = text.replace("__builtin_ia32_pause()", "BBIOS_CPU_PAUSE()")
+    path.write_text(text, encoding="utf-8", newline="\n")
     applied.append(f"{label} -> {path.name}")
 
 
 def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
     applied: list[str] = []
 
-    # 1. shadps4/common/signal_context.cpp: add ARM64 Darwin/iOS context guards if x86_64-only registers are referenced.
+    # 1. shadps4/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp:
+    #    move xbyak includes inside #ifdef ARCH_X86_64 and warn+return on ARM64 Zero-JIT.
+    flatten_cpp = (
+        gpu_dir / "shadps4" / "shader_recompiler" / "ir" / "passes" / "flatten_extended_userdata_pass.cpp"
+    )
+    if flatten_cpp.exists():
+        patch_file(
+            flatten_cpp,
+            '#include <xbyak/xbyak.h>\n#include <xbyak/xbyak_util.h>\n#include "common/arch.h"',
+            '#include "common/arch.h"\n#ifdef ARCH_X86_64\n#include <xbyak/xbyak.h>\n#include <xbyak/xbyak_util.h>\n#endif',
+            "guard xbyak includes",
+            applied,
+        )
+        patch_file(
+            flatten_cpp,
+            'UNREACHABLE_MSG("FlattenExtendedUserdataPass unimplemented for target architecture.");',
+            'LOG_WARNING(Render_Recompiler, "FlattenExtendedUserdataPass skipped on ARM64 Zero-JIT");\n    return;',
+            "skip FlattenExtendedUserdataPass on ARM64",
+            applied,
+        )
+
+    # 2. shadps4/common/signal_context.cpp: add ARM64 Darwin/iOS context stub including SetGpr.
     sig_ctx = gpu_dir / "shadps4" / "common" / "signal_context.cpp"
     if sig_ctx.exists():
         txt = sig_ctx.read_text(encoding="utf-8", errors="replace")
-        if "BBIOS_TARGET_IOS" not in txt and "#include \"common/signal_context.h\"" in txt:
+        if "BBIOS_TARGET_IOS" not in txt and '#include "common/signal_context.h"' in txt:
             guard = (
                 '#include "common/signal_context.h"\n'
                 "#if defined(BBIOS_TARGET_IOS)\n"
@@ -46,46 +107,73 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
                 "void* GetXmmPointer(void*, u8) { return nullptr; }\n"
                 "void* GetRip(void*) { return nullptr; }\n"
                 "void IncrementRip(void*, u64) {}\n"
+                "void SetGpr(void*, Gpr, u64) {}\n"
                 "bool IsWriteError(void*) { return false; }\n"
                 "} // namespace Common\n"
                 "#else\n"
             )
-            txt = txt.replace('#include "common/signal_context.h"\n', guard, 1) + "\n#endif // BBIOS_TARGET_IOS\n"
+            txt = (
+                txt.replace('#include "common/signal_context.h"\n', guard, 1)
+                + "\n#endif // BBIOS_TARGET_IOS\n"
+            )
             sig_ctx.write_text(txt, encoding="utf-8", newline="\n")
             applied.append("iOS signal_context stub -> signal_context.cpp")
 
-    # 2. shadps4/video_core/renderer_vulkan/vk_platform.cpp: enforce VK_KHR_portability_enumeration
-    #    and MoltenVK direct linking on iOS (no dlopen of desktop libvulkan.1.dylib).
+    # 3. shadps4/video_core/renderer_vulkan/vk_platform.cpp:
+    #    direct MoltenVK dispatch (no DynamicLoader dlopen), VK_KHR_portability_enumeration,
+    #    and vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR on iOS.
     vk_plat = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_platform.cpp"
     if vk_plat.exists():
         patch_file(
             vk_plat,
-            '#include <mach-o/dyld.h>',
-            '#include <mach-o/dyld.h>\n#include <TargetConditionals.h>',
+            "#include <mach-o/dyld.h>",
+            "#include <mach-o/dyld.h>\n#include <TargetConditionals.h>",
             "TargetConditionals include",
             applied,
         )
+        patch_file(
+            vk_plat,
+            "    case Frontend::WindowSystemType::Metal:\n"
+            "        extensions.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);\n"
+            "        break;",
+            "    case Frontend::WindowSystemType::Metal:\n"
+            "        extensions.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);\n"
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            "        extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);\n"
+            "#endif\n"
+            "        break;",
+            "portability enumeration extension",
+            applied,
+        )
+        patch_file(
+            vk_plat,
+            "    static vk::detail::DynamicLoader dl;\n"
+            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
+            '        dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));',
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(&vkGetInstanceProcAddr);\n"
+            "#else\n"
+            "    static vk::detail::DynamicLoader dl;\n"
+            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
+            '        dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));\n'
+            "#endif",
+            "direct MoltenVK dispatcher init",
+            applied,
+        )
+        patch_file(
+            vk_plat,
+            "        vk::InstanceCreateInfo{\n"
+            "            .pApplicationInfo = &application_info,",
+            "        vk::InstanceCreateInfo{\n"
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            "            .flags = vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR,\n"
+            "#endif\n"
+            "            .pApplicationInfo = &application_info,",
+            "enumerate portability KHR flag",
+            applied,
+        )
 
-    # 3. shim/bloodborne_cam.cpp: guard x86_64 runtime hooks on iOS ARM64 (touch/GameController drives camera).
-    bb_cam = gpu_dir / "shim" / "bloodborne_cam.cpp"
-    if bb_cam.exists():
-        txt = bb_cam.read_text(encoding="utf-8", errors="replace")
-        if "BBIOS_TARGET_IOS" not in txt:
-            stub = (
-                "#if defined(BBIOS_TARGET_IOS)\n"
-                '#include "bloodborne_cam.h"\n'
-                "namespace Core {\n"
-                "BloodborneCam& BloodborneCam::Instance() { static BloodborneCam inst; return inst; }\n"
-                "void BloodborneCam::Configure(bool, float, float, float, bool) {}\n"
-                "bool BloodborneCam::IsEnabled() const { return false; }\n"
-                "bool BloodborneCam::IsLockedOn() const { return false; }\n"
-                "} // namespace Core\n"
-                "#else\n"
-            )
-            bb_cam.write_text(stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n")
-            applied.append("iOS ARM64 bloodborne_cam stub -> bloodborne_cam.cpp")
-
-    # 4. shadps4/common/thread.cpp: avoid desktop pthread_setaffinity_np on iOS.
+    # 4. shadps4/common/thread.cpp: TargetConditionals + ARM64 yield pause helper.
     thread_cpp = gpu_dir / "shadps4" / "common" / "thread.cpp"
     if thread_cpp.exists():
         txt = thread_cpp.read_text(encoding="utf-8", errors="replace")
@@ -97,8 +185,165 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
                 "TargetConditionals in thread.cpp",
                 applied,
             )
+        ensure_pause_macro(thread_cpp, '#include "common/thread.h"', "ARM64 yield pause", applied)
 
-    # 5. shim/bbport_hang.cpp: guard x86_64 register dump on iOS ARM64.
+    # 5. shadps4/video_core/renderer_vulkan/vk_scheduler.cpp: ARM64 yield pause + Apple gettid.
+    vk_sched = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_scheduler.cpp"
+    if vk_sched.exists():
+        ensure_pause_macro(vk_sched, '#include "common/thread.h"', "ARM64 yield pause", applied)
+        patch_file(
+            vk_sched,
+            "static_cast<u32>(gettid()), ns);",
+            "#ifdef __APPLE__\n"
+            "                              0u, ns);\n"
+            "#else\n"
+            "                              static_cast<u32>(gettid()), ns);\n"
+            "#endif",
+            "Apple gettid fallback",
+            applied,
+        )
+
+    # 6. shadps4/video_core/renderer_vulkan/vk_bind_helper.h:
+    #    guard <x86intrin.h>, ARM64 yield pause, Common::FencedRDTSC().
+    bind_helper = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_bind_helper.h"
+    if bind_helper.exists():
+        patch_file(
+            bind_helper,
+            "#include <x86intrin.h>",
+            '#include "common/arch.h"\n#include "common/rdtsc.h"\n#ifdef ARCH_X86_64\n#include <x86intrin.h>\n#endif',
+            "guard x86intrin.h and include rdtsc.h",
+            applied,
+        )
+        ensure_pause_macro(bind_helper, '#include "common/types.h"', "ARM64 yield pause", applied)
+        patch_all_occurrences(
+            bind_helper, "__rdtsc()", "Common::FencedRDTSC()", "Common::FencedRDTSC", applied
+        )
+
+    # 7. shadps4/video_core/renderer_vulkan/vk_draw_pipe.h:
+    #    guard <x86intrin.h>, ARM64 yield pause, Common::FencedRDTSC(), Apple gettid.
+    draw_pipe = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_draw_pipe.h"
+    if draw_pipe.exists():
+        patch_file(
+            draw_pipe,
+            "#include <x86intrin.h>",
+            '#include "common/arch.h"\n#include "common/rdtsc.h"\n#ifdef ARCH_X86_64\n#include <x86intrin.h>\n#endif',
+            "guard x86intrin.h and include rdtsc.h",
+            applied,
+        )
+        ensure_pause_macro(draw_pipe, '#include "common/types.h"', "ARM64 yield pause", applied)
+        patch_all_occurrences(
+            draw_pipe, "__rdtsc()", "Common::FencedRDTSC()", "Common::FencedRDTSC", applied
+        )
+        patch_file(
+            draw_pipe,
+            "stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);",
+            "#ifdef __APPLE__\n"
+            "        stage_b_tid.store(0u, std::memory_order_release);\n"
+            "#else\n"
+            "        stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);\n"
+            "#endif",
+            "Apple gettid fallback",
+            applied,
+        )
+
+    # 8. shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp:
+    #    include "common/rdtsc.h" and replace __rdtsc() with Common::FencedRDTSC().
+    vk_rast = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_rasterizer.cpp"
+    if vk_rast.exists():
+        txt = vk_rast.read_text(encoding="utf-8", errors="replace")
+        if '"common/rdtsc.h"' not in txt and "__rdtsc()" in txt:
+            patch_file(
+                vk_rast,
+                '#include "common/debug.h"',
+                '#include "common/debug.h"\n#include "common/rdtsc.h"',
+                "include common/rdtsc.h",
+                applied,
+            )
+        patch_all_occurrences(
+            vk_rast, "__rdtsc()", "Common::FencedRDTSC()", "Common::FencedRDTSC", applied
+        )
+
+    # 9. shim/bbport_threads.h: add #elif defined(__APPLE__) using hardware_concurrency + QoS.
+    threads_h = gpu_dir / "shim" / "bbport_threads.h"
+    if threads_h.exists():
+        patch_file(
+            threads_h,
+            "#ifdef _WIN32\n#include <bit>\n#include <windows.h>\n#else",
+            "#ifdef _WIN32\n#include <bit>\n#include <windows.h>\n#elif defined(__APPLE__)\n#include <pthread.h>\n#else",
+            "Apple pthread include",
+            applied,
+        )
+        patch_file(
+            threads_h,
+            "inline void MakeBackground() {\n"
+            "    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);\n"
+            "}\n"
+            "#else",
+            "inline void MakeBackground() {\n"
+            "    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);\n"
+            "}\n"
+            "#elif defined(__APPLE__)\n"
+            "inline unsigned Available() {\n"
+            "    return std::max(1u, std::thread::hardware_concurrency());\n"
+            "}\n"
+            "inline void MakeBackground() {\n"
+            "    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);\n"
+            "}\n"
+            "#else",
+            "Apple BbThreads implementation",
+            applied,
+        )
+
+    # 10. shim/bbport_write_log.cpp: guard entire file under BBIOS_TARGET_IOS with no-op stubs.
+    write_log = gpu_dir / "shim" / "bbport_write_log.cpp"
+    if write_log.exists():
+        txt = write_log.read_text(encoding="utf-8", errors="replace")
+        if "BBIOS_TARGET_IOS" not in txt:
+            stub = (
+                "#if defined(BBIOS_TARGET_IOS)\n"
+                '#include "bbport_write_log.h"\n'
+                "namespace BbWriteLog {\n"
+                "bool Enabled() { return false; }\n"
+                "void Note(std::uint64_t, const void*, std::uint64_t, Source) {}\n"
+                "void NoteIntent(std::uint64_t, const void*, std::uint64_t, Source) {}\n"
+                "} // namespace BbWriteLog\n"
+                'extern "C" void bbgpu_dump_guest_writes(void*) {}\n'
+                "#else\n"
+            )
+            write_log.write_text(
+                stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n"
+            )
+            applied.append("iOS ARM64 bbport_write_log stub -> bbport_write_log.cpp")
+
+    # 11. shim/bloodborne_cam.cpp: exact non-inline stubs matching shim/bloodborne_cam.h.
+    bb_cam = gpu_dir / "shim" / "bloodborne_cam.cpp"
+    if bb_cam.exists():
+        txt = bb_cam.read_text(encoding="utf-8", errors="replace")
+        if "BBIOS_TARGET_IOS" not in txt:
+            stub = (
+                "#if defined(BBIOS_TARGET_IOS)\n"
+                '#include "bloodborne_cam.h"\n'
+                "namespace Core {\n"
+                "BloodborneCam& BloodborneCam::Instance() { static BloodborneCam inst; return inst; }\n"
+                "BloodborneCam::~BloodborneCam() = default;\n"
+                "void BloodborneCam::Shutdown() {}\n"
+                "void BloodborneCam::Configure(bool, float, float, float, bool) {}\n"
+                "bool BloodborneCam::SetEnabled(bool) { return false; }\n"
+                "bool BloodborneCam::IsLockedOn() const noexcept { return false; }\n"
+                "void BloodborneCam::OnMouseMotion(float, float) {}\n"
+                "void BloodborneCam::Apply(uintptr_t) {}\n"
+                "void BloodborneCam::Turn(uintptr_t, float, float) {}\n"
+                "bool BloodborneCam::InitializeAddresses() { return false; }\n"
+                "void BloodborneCam::TurnDrawnPosition(uintptr_t, float, float) {}\n"
+                "} // namespace Core\n"
+                "#else\n"
+            )
+            bb_cam.write_text(
+                stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n"
+            )
+            applied.append("iOS ARM64 bloodborne_cam stub -> bloodborne_cam.cpp")
+
+    # 12. shim/bbport_hang.cpp: guard x86_64 register dump on iOS ARM64 with BbHang::OnFlip().
     hang_cpp = gpu_dir / "shim" / "bbport_hang.cpp"
     if hang_cpp.exists():
         txt = hang_cpp.read_text(encoding="utf-8", errors="replace")
@@ -106,13 +351,18 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             stub = (
                 "#if defined(BBIOS_TARGET_IOS)\n"
                 '#include "bbport_hang.h"\n'
+                "namespace BbHang {\n"
+                "void OnFlip() {}\n"
+                "} // namespace BbHang\n"
                 'extern "C" void bbgpu_hang_set_image(unsigned char*, uint64_t) {}\n'
                 "#else\n"
             )
-            hang_cpp.write_text(stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n")
+            hang_cpp.write_text(
+                stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n"
+            )
             applied.append("iOS ARM64 bbport_hang stub -> bbport_hang.cpp")
 
-    # 6. shim/bbport_frame_rate.cpp: guard x86_64 live binary patch on iOS (our AOT handles timing).
+    # 13. shim/bbport_frame_rate.cpp: guard x86_64 live binary patch with BbFrameRate::*.
     fr_cpp = gpu_dir / "shim" / "bbport_frame_rate.cpp"
     if fr_cpp.exists():
         txt = fr_cpp.read_text(encoding="utf-8", errors="replace")
@@ -120,32 +370,40 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             stub = (
                 "#if defined(BBIOS_TARGET_IOS)\n"
                 '#include "bbport_frame_rate.h"\n'
+                "namespace BbFrameRate {\n"
+                "void PatchImage(unsigned char*, std::uint64_t) {}\n"
+                "void OnFlip() {}\n"
+                "} // namespace BbFrameRate\n"
                 'extern "C" void bbgpu_frame_rate_patch(unsigned char*, uint64_t) {}\n'
                 "#else\n"
             )
-            fr_cpp.write_text(stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n")
+            fr_cpp.write_text(
+                stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n"
+            )
             applied.append("iOS ARM64 bbport_frame_rate stub -> bbport_frame_rate.cpp")
 
     return applied
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Patch Supermedo/bloodborne_pc/gpu for iOS ARM64 + MoltenVK.")
+    parser = argparse.ArgumentParser(
+        description="Patch Supermedo/bloodborne_pc/gpu for iOS ARM64 + MoltenVK."
+    )
     parser.add_argument("gpu_dir", type=pathlib.Path, help="Path to external/bloodborne_pc/gpu")
     args = parser.parse_args()
 
     gpu_dir = args.gpu_dir.resolve()
     if not (gpu_dir / "bbgpu.h").exists():
-        print(f"[patch_upstream_gpu] ERROR: {gpu_dir / 'bbgpu.h'} not found.", file=sys.stderr)
+        print(f"[patch_bbgpu_ios_arm64] ERROR: {gpu_dir / 'bbgpu.h'} not found.", file=sys.stderr)
         return 1
 
     applied = patch_gpu_tree(gpu_dir)
     if applied:
-        print(f"[patch_upstream_gpu] Applied {len(applied)} iOS ARM64 patches:")
+        print(f"[patch_bbgpu_ios_arm64] Applied {len(applied)} iOS ARM64 patches:")
         for item in applied:
             print(f"  + {item}")
     else:
-        print("[patch_upstream_gpu] Tree already patched for iOS ARM64.")
+        print("[patch_bbgpu_ios_arm64] Tree already patched for iOS ARM64.")
     return 0
 
 

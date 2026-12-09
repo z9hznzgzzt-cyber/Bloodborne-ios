@@ -1,6 +1,7 @@
 #include "orbis_hle_internal.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,16 +46,16 @@ typedef struct bbios_libc_file {
 typedef struct bbios_tss_slot {
     bool     in_use;
     uint64_t dtor_rip;
-    uint64_t value;
 } bbios_tss_slot_t;
 
-static bbios_atexit_entry_t g_atexit_table[BBIOS_MAX_ATEXIT_HANDLERS];
-static size_t               g_atexit_count = 0;
-static bbios_libc_file_t    g_libc_files[BBIOS_MAX_LIBC_FILES];
-static bbios_tss_slot_t     g_tss_slots[BBIOS_MAX_TSS_KEYS];
-static uint32_t             g_rand_state   = 1U;
-static char                 g_strtok_buf_ptr_state[8];
-static char                *g_strtok_save  = NULL;
+static bbios_atexit_entry_t    g_atexit_table[BBIOS_MAX_ATEXIT_HANDLERS];
+static size_t                  g_atexit_count = 0;
+static bbios_libc_file_t       g_libc_files[BBIOS_MAX_LIBC_FILES];
+static bbios_tss_slot_t        g_tss_slots[BBIOS_MAX_TSS_KEYS];
+static _Thread_local uint64_t  t_tss_values[BBIOS_MAX_TSS_KEYS];
+static atomic_flag             g_cxa_guard_lock = ATOMIC_FLAG_INIT;
+static uint32_t                g_rand_state   = 1U;
+static char                   *g_strtok_save  = NULL;
 
 void bbios_libc_reset(void) {
     g_atexit_count = 0;
@@ -68,7 +69,8 @@ void bbios_libc_reset(void) {
         g_libc_files[i].tag_magic = 0;
     }
     memset(g_tss_slots, 0, sizeof(g_tss_slots));
-    memset(g_strtok_buf_ptr_state, 0, sizeof(g_strtok_buf_ptr_state));
+    memset(t_tss_values, 0, sizeof(t_tss_values));
+    atomic_flag_clear_explicit(&g_cxa_guard_lock, memory_order_release);
     g_rand_state  = 1U;
     g_strtok_save = NULL;
 }
@@ -106,8 +108,8 @@ static uint64_t hle_libc_atexit(
     uint64_t func_rip, uint64_t rsi, uint64_t rdx,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    return hle_libc_cxa_atexit(func_rip, 0ULL, 0ULL, rcx, r8, r9, ctx);
     (void)rsi; (void)rdx;
+    return hle_libc_cxa_atexit(func_rip, 0ULL, 0ULL, rcx, r8, r9, ctx);
 }
 
 static uint64_t hle_libc_cxa_finalize(
@@ -124,8 +126,20 @@ static uint64_t hle_libc_cxa_guard_acquire(
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (guard_ptr == 0) return 0ULL;
-    const uint8_t *g = (const uint8_t *)(uintptr_t)guard_ptr;
-    return (*g == 0U) ? 1ULL : 0ULL;
+    uint8_t *g = (uint8_t *)(uintptr_t)guard_ptr;
+    for (;;) {
+        while (atomic_flag_test_and_set_explicit(&g_cxa_guard_lock, memory_order_acquire)) {}
+        if (g[0] != 0U) {
+            atomic_flag_clear_explicit(&g_cxa_guard_lock, memory_order_release);
+            return 0ULL;
+        }
+        if (g[1] == 0U) {
+            g[1] = 1U;
+            atomic_flag_clear_explicit(&g_cxa_guard_lock, memory_order_release);
+            return 1ULL;
+        }
+        atomic_flag_clear_explicit(&g_cxa_guard_lock, memory_order_release);
+    }
 }
 
 static uint64_t hle_libc_cxa_guard_release(
@@ -134,7 +148,11 @@ static uint64_t hle_libc_cxa_guard_release(
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (guard_ptr != 0) {
-        *(uint8_t *)(uintptr_t)guard_ptr = 1U;
+        uint8_t *g = (uint8_t *)(uintptr_t)guard_ptr;
+        while (atomic_flag_test_and_set_explicit(&g_cxa_guard_lock, memory_order_acquire)) {}
+        g[0] = 1U;
+        g[1] = 0U;
+        atomic_flag_clear_explicit(&g_cxa_guard_lock, memory_order_release);
     }
     return 0ULL;
 }
@@ -145,7 +163,11 @@ static uint64_t hle_libc_cxa_guard_abort(
 ) {
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (guard_ptr != 0) {
-        *(uint8_t *)(uintptr_t)guard_ptr = 0U;
+        uint8_t *g = (uint8_t *)(uintptr_t)guard_ptr;
+        while (atomic_flag_test_and_set_explicit(&g_cxa_guard_lock, memory_order_acquire)) {}
+        g[0] = 0U;
+        g[1] = 0U;
+        atomic_flag_clear_explicit(&g_cxa_guard_lock, memory_order_release);
     }
     return 0ULL;
 }
@@ -168,10 +190,14 @@ static uint64_t hle_libc_halt_guest(
 static void *guest_aligned_alloc_impl(size_t size, size_t alignment, bool zero_fill) {
     if (size == 0) size = 16U;
     if (alignment < 16U) alignment = 16U;
+    if (alignment > (SIZE_MAX >> 1U)) return NULL;
     if ((alignment & (alignment - 1U)) != 0U) {
         size_t p2 = 16U;
         while (p2 < alignment) p2 <<= 1;
         alignment = p2;
+    }
+    if (size > SIZE_MAX - sizeof(bbios_heap_hdr_t) - alignment) {
+        return NULL;
     }
 
     size_t total = sizeof(bbios_heap_hdr_t) + alignment + size;
@@ -238,7 +264,12 @@ static uint64_t hle_libc_calloc(
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
     (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
-    size_t total = (size_t)nmemb * (size_t)sz;
+    size_t count = (size_t)nmemb;
+    size_t elem  = (size_t)sz;
+    if (count != 0U && elem > SIZE_MAX / count) {
+        return 0ULL;
+    }
+    size_t total = count * elem;
     return (uint64_t)(uintptr_t)guest_aligned_alloc_impl(total, 16U, true);
 }
 
@@ -1515,8 +1546,8 @@ static uint64_t hle_libc_vsprintf(
     uint64_t buf_ptr, uint64_t fmt_ptr, uint64_t va_list_ptr,
     uint64_t rcx, uint64_t r8, uint64_t r9, bbios_x64_context_t *ctx
 ) {
-    return hle_libc_vsnprintf(buf_ptr, 65536ULL, fmt_ptr, va_list_ptr, r8, r9, ctx);
     (void)rcx;
+    return hle_libc_vsnprintf(buf_ptr, 65536ULL, fmt_ptr, va_list_ptr, r8, r9, ctx);
 }
 
 static uint64_t hle_libc_printf(
@@ -1625,7 +1656,7 @@ static uint64_t hle_libc_tss_create(
         if (!g_tss_slots[i].in_use) {
             g_tss_slots[i].in_use   = true;
             g_tss_slots[i].dtor_rip = dtor_rip;
-            g_tss_slots[i].value    = 0ULL;
+            t_tss_values[i]         = 0ULL;
             *(uint32_t *)(uintptr_t)out_key_ptr = i + 1U;
             return 0ULL;
         }
@@ -1641,7 +1672,7 @@ static uint64_t hle_libc_tss_get(
     if (key == 0 || key > BBIOS_MAX_TSS_KEYS || !g_tss_slots[key - 1U].in_use) {
         return 0ULL;
     }
-    return g_tss_slots[key - 1U].value;
+    return t_tss_values[key - 1U];
 }
 
 static uint64_t hle_libc_tss_set(
@@ -1652,7 +1683,7 @@ static uint64_t hle_libc_tss_set(
     if (key == 0 || key > BBIOS_MAX_TSS_KEYS || !g_tss_slots[key - 1U].in_use) {
         return 2ULL;
     }
-    g_tss_slots[key - 1U].value = val;
+    t_tss_values[key - 1U] = val;
     return 0ULL;
 }
 
@@ -1663,7 +1694,7 @@ static uint64_t hle_libc_tss_delete(
     (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9; (void)ctx;
     if (key >= 1U && key <= BBIOS_MAX_TSS_KEYS) {
         g_tss_slots[key - 1U].in_use = false;
-        g_tss_slots[key - 1U].value  = 0ULL;
+        t_tss_values[key - 1U]       = 0ULL;
     }
     return 0ULL;
 }

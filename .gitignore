@@ -12,6 +12,9 @@ Payload/
 *.xcodeproj/
 *.xcworkspace/
 DerivedData/
+.DS_Store
+build-commit.txt
+*.spv
 
 # Upstream checkout & copyrighted game dumps (never commit!)
 external/

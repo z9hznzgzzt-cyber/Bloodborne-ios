@@ -1,5 +1,6 @@
 #include "bbios/bbios_memory.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,18 +113,26 @@ static int file_seek64(FILE *fp, uint64_t offset) {
 }
 
 static struct {
-    bool     initialized;
-    uint8_t *direct_base;
-    uint64_t direct_reserved;
-    uint64_t direct_committed;
-    uint64_t flexible_committed;
-    uint64_t physical_ram;
-    uint64_t jetsam_budget;
-    uint64_t recommended_direct;
-    uint64_t recommended_flex;
-    bool     has_increased_limit;
-    bool     is_12gb_class;
+    bool             initialized;
+    uint8_t         *direct_base;
+    uint64_t         direct_reserved;
+    _Atomic uint64_t direct_committed;
+    _Atomic uint64_t flexible_committed;
+    uint64_t         physical_ram;
+    uint64_t         jetsam_budget;
+    uint64_t         recommended_direct;
+    uint64_t         recommended_flex;
+    bool             has_increased_limit;
+    bool             is_12gb_class;
 } g_mem = {0};
+
+static void atomic_sub_saturating(_Atomic uint64_t *val, uint64_t delta) {
+    uint64_t cur = atomic_load_explicit(val, memory_order_relaxed);
+    while (cur >= delta &&
+           !atomic_compare_exchange_weak_explicit(
+               val, &cur, cur - delta, memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
 
 static bbios_eboot_image_info_t g_eboot = {0};
 static uint64_t                 g_eboot_base_vaddr = 0;
@@ -165,6 +174,70 @@ void *bbios_memory_get_direct_base(void) {
     return g_mem.direct_base;
 }
 
+bool bbios_mem_is_mapped(uint64_t address, size_t size) {
+    if (address < 0x1000ULL || size == 0U || address > UINT64_MAX - (uint64_t)size) {
+        return false;
+    }
+#if defined(__APPLE__) && defined(KERN_SUCCESS)
+    uint8_t probe[64];
+    size_t offset = 0U;
+    while (offset < size) {
+        size_t chunk = size - offset;
+        if (chunk > sizeof(probe)) {
+            chunk = sizeof(probe);
+        }
+        vm_size_t out_size = 0;
+        kern_return_t kr = vm_read_overwrite(
+            mach_task_self(),
+            (vm_address_t)(address + offset),
+            (vm_size_t)chunk,
+            (vm_address_t)probe,
+            &out_size
+        );
+        if (kr != KERN_SUCCESS || out_size != (vm_size_t)chunk) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+#elif defined(_WIN32) && defined(MEM_FREE)
+    uint64_t cursor = address;
+    uint64_t end = address + (uint64_t)size;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)(uintptr_t)cursor, &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0U) {
+            return false;
+        }
+        uint64_t region_end = (uint64_t)(uintptr_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
+        if (region_end <= cursor) {
+            return false;
+        }
+        cursor = region_end;
+    }
+    return true;
+#else
+    if (g_mem.direct_base != NULL && g_mem.direct_reserved > 0ULL) {
+        uint64_t dbase = (uint64_t)(uintptr_t)g_mem.direct_base;
+        if (address >= dbase && (address - dbase) <= g_mem.direct_reserved &&
+            (uint64_t)size <= g_mem.direct_reserved - (address - dbase)) {
+            return true;
+        }
+    }
+    if (g_eboot.image_base != NULL && g_eboot.image_span_bytes > 0ULL) {
+        uint64_t ebase = (uint64_t)(uintptr_t)g_eboot.image_base;
+        if (address >= ebase && (address - ebase) <= g_eboot.image_span_bytes &&
+            (uint64_t)size <= g_eboot.image_span_bytes - (address - ebase)) {
+            return true;
+        }
+    }
+    return true;
+#endif
+}
+
 #if !defined(_WIN32)
 static int to_posix_prot(int prot_flags) {
     int p = PROT_NONE;
@@ -181,6 +254,8 @@ int bbios_memory_init(uint64_t requested_direct_bytes, uint64_t requested_flex_b
     }
 
     memset(&g_mem, 0, sizeof(g_mem));
+    atomic_store_explicit(&g_mem.direct_committed, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&g_mem.flexible_committed, 0ULL, memory_order_relaxed);
     probe_hardware_ram_tier(&g_mem.physical_ram, &g_mem.is_12gb_class);
 
     /*
@@ -285,17 +360,21 @@ void bbios_memory_shutdown(void) {
     munmap(g_mem.direct_base, (size_t)g_mem.direct_reserved);
 #endif
     memset(&g_mem, 0, sizeof(g_mem));
+    atomic_store_explicit(&g_mem.direct_committed, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&g_mem.flexible_committed, 0ULL, memory_order_relaxed);
 }
 
 void *bbios_map_direct_memory(uint64_t guest_offset, size_t size, int prot_flags) {
-    if (!g_mem.initialized || size == 0) {
+    if (!g_mem.initialized || size == 0 ||
+        (uint64_t)size > g_mem.direct_reserved ||
+        guest_offset > g_mem.direct_reserved - (uint64_t)size) {
         return NULL;
     }
     uint64_t aligned_off  = align_down_16k(guest_offset);
     uint64_t end_off      = align_up_16k(guest_offset + (uint64_t)size);
     uint64_t aligned_size = end_off - aligned_off;
 
-    if (aligned_off + aligned_size > g_mem.direct_reserved) {
+    if (end_off > g_mem.direct_reserved || aligned_off > g_mem.direct_reserved - aligned_size) {
         return NULL;
     }
 
@@ -318,7 +397,7 @@ void *bbios_map_direct_memory(uint64_t guest_offset, size_t size, int prot_flags
     }
 #endif
 
-    g_mem.direct_committed += aligned_size;
+    atomic_fetch_add_explicit(&g_mem.direct_committed, aligned_size, memory_order_relaxed);
     return g_mem.direct_base + guest_offset;
 }
 
@@ -343,7 +422,7 @@ void *bbios_map_flexible_memory(void *addr_hint, size_t size, int prot_flags) {
         return NULL;
     }
 #endif
-    g_mem.flexible_committed += aligned_size;
+    atomic_fetch_add_explicit(&g_mem.flexible_committed, aligned_size, memory_order_relaxed);
     return res;
 }
 
@@ -362,8 +441,8 @@ void bbios_memory_get_stats(bbios_memory_stats_t *out_stats) {
     out_stats->physical_ram_bytes          = g_mem.physical_ram;
     out_stats->jetsam_safe_budget_bytes    = g_mem.jetsam_budget;
     out_stats->direct_reserved_bytes       = g_mem.direct_reserved;
-    out_stats->direct_committed_bytes      = g_mem.direct_committed;
-    out_stats->flexible_committed_bytes    = g_mem.flexible_committed;
+    out_stats->direct_committed_bytes      = atomic_load_explicit(&g_mem.direct_committed, memory_order_relaxed);
+    out_stats->flexible_committed_bytes    = atomic_load_explicit(&g_mem.flexible_committed, memory_order_relaxed);
     out_stats->has_increased_memory_limit  = g_mem.has_increased_limit;
     out_stats->is_12gb_class_device        = g_mem.is_12gb_class;
     out_stats->recommended_direct_bytes    = g_mem.recommended_direct;
@@ -433,18 +512,14 @@ void bbios_free_guest_tls_block(uint64_t fs_base) {
         void  *base = meta->backing_base;
         meta->magic = 0;
         bbios_unmap_memory(base, sz);
-        if (g_mem.flexible_committed >= sz) {
-            g_mem.flexible_committed -= sz;
-        }
+        atomic_sub_saturating(&g_mem.flexible_committed, (uint64_t)sz);
     }
 }
 
 void bbios_release_orbis_entry_stack(void) {
     if (g_entry_stack_base != NULL && g_entry_stack_size > 0) {
         bbios_unmap_memory(g_entry_stack_base, g_entry_stack_size);
-        if (g_mem.flexible_committed >= g_entry_stack_size) {
-            g_mem.flexible_committed -= g_entry_stack_size;
-        }
+        atomic_sub_saturating(&g_mem.flexible_committed, (uint64_t)g_entry_stack_size);
         g_entry_stack_base = NULL;
         g_entry_stack_size = 0;
     }

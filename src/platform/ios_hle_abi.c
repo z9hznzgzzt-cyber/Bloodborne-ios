@@ -74,7 +74,7 @@ static const char *intern_arena_string(const char *str) {
     if (!str) str = "";
     size_t len = strlen(str) + 1U;
     if (g_nid_str_used + len > BBIOS_NID_ARENA_CAPACITY) {
-        return str;
+        return "auto_stub:overflow";
     }
     char *dst = &g_nid_str_arena[g_nid_str_used];
     memcpy(dst, str, len);
@@ -523,9 +523,12 @@ bool bbios_hle_try_dispatch(bbios_x64_context_t *ctx) {
      * (e.g. exit/_Exit/abort setting ctx->rip = 0, or longjmp restoring saved RIP/RSP).
      */
     if (ctx->rip == entry_rip) {
-        uint64_t *stack_top = (uint64_t *)(uintptr_t)ctx->rsp;
-        ctx->rip = *stack_top;
-        ctx->rsp += 8ULL;
+        if (ctx->rsp == 0ULL) {
+            ctx->rip = 0ULL;
+        } else {
+            memcpy(&ctx->rip, (const void *)(uintptr_t)ctx->rsp, sizeof(uint64_t));
+            ctx->rsp += 8ULL;
+        }
     }
     return true;
 }

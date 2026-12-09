@@ -46,8 +46,6 @@ public struct SystemDiagnostics {
     public let flexiblePoolTargetGB: Double
     public let memoryTier: MemoryDeviceTier
     public let hasIncreasedMemoryEntitlement: Bool
-    public let staticAOTActive: Bool
-    public let jitActive: Bool
     public let dumpState: DumpValidationState
     public let gameFolderName: String
 }
@@ -105,8 +103,6 @@ public enum GameDumpValidator {
             flexiblePoolTargetGB: Double(effectiveFlex) / 1_073_741_824.0,
             memoryTier: resolvedTier,
             hasIncreasedMemoryEntitlement: stats.has_increased_memory_limit,
-            staticAOTActive: true,
-            jitActive: bbios_ios_is_jit_available(),
             dumpState: dumpState,
             gameFolderName: gameURL.lastPathComponent
         )

@@ -1002,6 +1002,15 @@ extern "C" void bbios_gpu_resize(uint32_t output_width, uint32_t output_height) 
     g_gpu.config.output_height    = output_height;
     g_gpu.metalLayer.drawableSize = CGSizeMake(output_width, output_height);
     g_gpu.metalfxUpscaler.resizeOutput(output_width, output_height);
+#if defined(BBIOS_HAS_BBGPU_MOLTENVK)
+    const float scale = (float)g_gpu.metalLayer.contentsScale;
+    bbios_bbgpu_ios_set_metal_layer(
+        (__bridge void *)g_gpu.metalLayer,
+        output_width,
+        output_height,
+        scale > 0.0f ? scale : 2.0f
+    );
+#endif
 }
 
 extern "C" int bbios_gpu_set_target_fps(uint32_t target_fps) {

@@ -64,6 +64,22 @@ python -m unittest discover -s tests -p "test_*.py" -v
    zip -qr Bloodborne-iOS-AOT.ipa Payload
    ```
 
+#### Opção C — Caminho B (GPU completa `libbbgpu_ios.a` + MoltenVK)
+Para compilar com o backend completo de tradução GNM → SPIR-V → MoltenVK/Metal em um Mac ou VM macOS:
+1. Baixe as dependências iOS (Vulkan-Headers, MoltenVK.xcframework, fmt, miniz, Zydis, sirit) e compile `libbbgpu_ios.a`:
+   ```bash
+   ./scripts/setup_ios_moltenvk.sh
+   ```
+2. Gere o projeto Xcode usando a spec do Caminho B e compile normalmente:
+   ```bash
+   xcodegen generate --spec project_bbgpu_ios.yml
+   xcodebuild -project BloodborneiOS.xcodeproj -scheme BloodborneiOS \
+     -configuration Release -sdk iphoneos -arch arm64 \
+     -derivedDataPath build-bbgpu CODE_SIGN_IDENTITY="" \
+     CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+   ```
+   *(Por padrão `project_bbgpu_ios.yml` define `BBIOS_NO_AOT_SHARDS=1`; troque localmente para `BBIOS_HAS_AOT_SHARDS=1` se tiver shards gerados em `generated/aot/`).*
+
 ### Passo 4 — Preparar os Arquivos no iPhone
 1. Em **Arquivos › No Meu iPhone › Bloodborne iOS**, copie a pasta `games` inteira (preservando `eboot.bin`, `sce_sys/param.sfo` e `dvdroot_ps4/`).
 2. Gere o cache externo de shaders Metal localmente a partir do seu cache SPIR-V v16:
@@ -71,4 +87,4 @@ python -m unittest discover -s tests -p "test_*.py" -v
    python tools/boot_runner/prepare_metal_compute_cache.py <pasta_cache_spv> DiagnosticoMetal
    ```
    E copie a pasta `DiagnosticoMetal` (`Compute/` e `Graphics/`) para **Arquivos › No Meu iPhone › Bloodborne iOS**.
-3. Abra o app, toque em **Iniciar Bloodborne** e acompanhe o progresso no overlay de log ao vivo ou compartilhe o `Diagnostico.log`.
+3. Abra o app, toque em **JOGAR** e acompanhe o progresso no overlay de log ao vivo ou compartilhe o `Diagnostico.log`.

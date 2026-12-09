@@ -152,6 +152,8 @@ list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_fsr4\\.cpp$")
 list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_fsr411_native\\.cpp$")
 list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_fsr412_driver\\.cpp$")
 list(FILTER VIDEO_CORE EXCLUDE REGEX "fsr411/fsr411\\.cpp$")
+list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_temporal_upscaler\\.cpp$")
+list(FILTER VIDEO_CORE EXCLUDE REGEX "vk_frame_generation\\.cpp$")
 
 set(SHADPS4_COMMON
     "${BBPC_GPU_DIR}/shadps4/common/decoder.cpp"
@@ -186,6 +188,7 @@ set(PORTABLE_SHIM_SOURCES
 set(BBIOS_IOS_SHIMS
     "${BBIOS_REPO_ROOT}/src/gpu/bbgpu_ios_window_shim.mm"
     "${BBIOS_REPO_ROOT}/src/gpu/bbgpu_ios_runtime_bridge.cpp"
+    "${BBIOS_REPO_ROOT}/src/gpu/bbgpu_ios_stubs.cpp"
 )
 
 add_library(bbgpu_ios STATIC

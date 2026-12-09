@@ -34,7 +34,10 @@ static uint64_t log_monotonic_ns(void) {
     LARGE_INTEGER now;
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
-    return freq.QuadPart > 0 ? (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart) : 0ULL;
+    if (freq.QuadPart <= 0) return 0ULL;
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t f     = (uint64_t)freq.QuadPart;
+    return (ticks / f) * 1000000000ULL + ((ticks % f) * 1000000000ULL) / f;
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
@@ -165,6 +168,8 @@ static void run_guest_context(bbios_x64_context_t *context) {
             }
         }
     }
+    bbios_aot_telemetry_t flush_tel;
+    bbios_cpu_get_telemetry(&flush_tel);
 }
 
 int bbios_guest_boot_run(const char *documents, uint64_t direct_bytes, uint64_t flexible_bytes) {

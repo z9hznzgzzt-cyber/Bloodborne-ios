@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct bbios_pm4_stats {
     size_t packets;
     size_t barriers;
@@ -114,6 +118,7 @@ static inline const char *bbios_pm4_wait_result_name(bbios_pm4_wait_result_t res
 static inline bool bbios_gnm_scan_pm4(
     const uint32_t *words, size_t word_count, bbios_pm4_stats_t *stats
 ) {
+    if (!stats) return false;
     if (!words && word_count != 0) return false;
     bbios_pm4_stats_t current = {0, 0};
     for (size_t i = 0; i < word_count;) {
@@ -142,6 +147,7 @@ static inline bool bbios_gnm_scan_buffers(
     uint32_t count, const void *const *buffers, const uint32_t *sizes,
     bbios_pm4_stats_t *stats
 ) {
+    if (!stats) return false;
     if (count && (!buffers || !sizes)) return false;
     bbios_pm4_stats_t total = {0, 0};
     for (uint32_t i = 0; i < count; ++i) {
@@ -157,5 +163,9 @@ static inline bool bbios_gnm_scan_buffers(
     *stats = total;
     return true;
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
