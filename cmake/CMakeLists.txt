@@ -229,6 +229,7 @@ target_compile_options(bbgpu_ios PRIVATE
     -Wno-missing-field-initializers
     -Wno-unused-parameter
     -fno-fast-math
+    "$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:SHELL:-include \"${BBPC_GPU_DIR}/shadps4/common/polyfill_thread.h\">"
 )
 
 target_link_libraries(bbgpu_ios PUBLIC

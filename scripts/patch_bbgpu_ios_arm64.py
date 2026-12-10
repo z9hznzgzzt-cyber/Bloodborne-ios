@@ -263,6 +263,49 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             vk_rast, "__rdtsc()", "Common::FencedRDTSC()", "Common::FencedRDTSC", applied
         )
 
+    # 8b. shadps4/video_core/amdgpu/liverpool.cpp:
+    #     pthread_getcpuclockid and getrusage(RUSAGE_THREAD) are Linux-only (not in Darwin/iOS).
+    liverpool_cpp = gpu_dir / "shadps4" / "video_core" / "amdgpu" / "liverpool.cpp"
+    if liverpool_cpp.exists():
+        patch_file(
+            liverpool_cpp,
+            "#ifndef _WIN32\n    if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {",
+            "#ifdef __linux__\n    if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {",
+            "Linux-only pthread_getcpuclockid guard",
+            applied,
+        )
+        patch_file(
+            liverpool_cpp,
+            "#ifndef _WIN32 // bbport: per-thread rusage statistics are Linux-only",
+            "#ifdef __linux__ // bbport: per-thread rusage statistics are Linux-only",
+            "Linux-only RUSAGE_THREAD guard",
+            applied,
+        )
+
+    # 8c. shadps4/video_core/amdgpu/pm4_cmds.h:
+    #     On Darwin arm64, u64 is unsigned long long while VAddr (uintptr_t) is unsigned long,
+    #     so reinterpret_cast<T>(u64) fails when T is an integer type. Use static_cast for non-pointers.
+    pm4_cmds_h = gpu_dir / "shadps4" / "video_core" / "amdgpu" / "pm4_cmds.h"
+    if pm4_cmds_h.exists():
+        import re as _re
+        txt = pm4_cmds_h.read_text(encoding="utf-8", errors="replace")
+        if "bbios_cast_addr" not in txt and "reinterpret_cast<T>(" in txt:
+            helper = (
+                "#include <type_traits>\n"
+                "template <typename T>\n"
+                "inline T bbios_cast_addr(u64 addr) {\n"
+                "    if constexpr (std::is_pointer_v<T>) {\n"
+                "        return reinterpret_cast<T>(addr);\n"
+                "    } else {\n"
+                "        return static_cast<T>(addr);\n"
+                "    }\n"
+                "}\n"
+            )
+            txt = txt.replace('#include "common/types.h"\n', '#include "common/types.h"\n' + helper, 1)
+            txt = _re.sub(r"return reinterpret_cast<T>\(([^;]+)\);", r"return bbios_cast_addr<T>(\1);", txt)
+            pm4_cmds_h.write_text(txt, encoding="utf-8", newline="\n")
+            applied.append("Darwin u64/VAddr bbios_cast_addr -> pm4_cmds.h")
+
     # 9. shim/bbport_threads.h: add #elif defined(__APPLE__) using hardware_concurrency + QoS.
     threads_h = gpu_dir / "shim" / "bbport_threads.h"
     if threads_h.exists():
