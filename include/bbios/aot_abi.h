@@ -14,8 +14,8 @@ extern "C" {
  *
  * Shared across:
  *   - Track 1: Offline Static Lifter (`tools/bbrecomp` -> generated C17 shards)
- *   - Track 2: ARM64 AOT Dispatcher & Zero-JIT Fallback Interpreter (`src/cpu/*`)
- *   - Track 3: Orbis HLE & FSELF Loader (`src/platform/*`, `src/hle/*`)
+ *   - Track 2: ARM64 AOT Dispatcher & Zero-JIT Fallback Interpreter (`src/cpu/`)
+ *   - Track 3: Orbis HLE & FSELF Loader (`src/platform/`, `src/hle/`)
  *
  * Real Bloodborne v1.09 (`eboot.bin` FSELF) Layout Reference:
  *   - Container: PS4 FSELF (magic 0x4F 0x15 0x3D 0x1D, 8 unencrypted segments, ELF64 at +0x120)

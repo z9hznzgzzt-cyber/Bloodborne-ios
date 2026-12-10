@@ -391,24 +391,10 @@ extern "C" int bbios_gpu_submit_gnm_command_buffers(uint32_t            count,
 
     g_submitted_gnm_packets.fetch_add(draw.packets + constant.packets, std::memory_order_relaxed);
     g_gnm_hazard_barriers.fetch_add(draw.barriers + constant.barriers, std::memory_order_relaxed);
-    // The initial boot wait is a diagnostic until the queue can suspend and resume it.
-    if (!g_logged_gnm_wait.load(std::memory_order_relaxed)) {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (dcb_sizes_bytes[i] == 0) continue;
-            const auto *packet = static_cast<const uint32_t *>(dcb_ptrs[i]);
-            const uint32_t header = packet[0];
-            if (header >> 30 == 3 && ((header >> 8) & 0xffU) == 0x3c &&
-                !g_logged_gnm_wait.exchange(true, std::memory_order_relaxed)) {
-                const size_t words = ((header >> 16) & 0x3fffU) + 2U;
-                const auto result = bbios_pm4_poll_wait_reg_mem(packet, words, read_gnm_wait_word, nullptr);
-                NSLog(@"GNM WAIT_REG_MEM | first poll=%s", bbios_pm4_wait_result_name(result));
-                char line[160];
-                snprintf(line, sizeof(line), "Submissao PM4 validada | bytes=%u | WAIT_REG_MEM=%s",
-                         dcb_sizes_bytes[i], bbios_pm4_wait_result_name(result));
-                bbios_guest_boot_log(line);
-            }
-            break;
-        }
+    if (!g_logged_gnm_wait.exchange(true, std::memory_order_relaxed)) {
+        char line[96];
+        snprintf(line, sizeof(line), "Submissao PM4 validada | buffers=%u", count);
+        bbios_guest_boot_log(line);
     }
     return 0;
 }
