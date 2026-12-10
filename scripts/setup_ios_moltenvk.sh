@@ -141,7 +141,7 @@ cmake -S "${REPO_ROOT}/cmake" -B "${BUILD_DIR}" -G Ninja \
   -DBBIOS_DEPS_DIR="${DEPS_DIR}" \
   -DBBIOS_BOOST_INCLUDE="${BOOST_INCLUDE}"
 
-cmake --build "${BUILD_DIR}" --target bbgpu_ios -j "$(sysctl -n hw.ncpu)"
+cmake --build "${BUILD_DIR}" --target bbgpu_ios -j "$(sysctl -n hw.ncpu)" -- -k 0
 
 echo "=== [6/6] Build complete ==="
 ls -lh "${BUILD_DIR}/libbbgpu_ios.a"

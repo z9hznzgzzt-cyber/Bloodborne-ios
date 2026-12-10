@@ -203,6 +203,50 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             applied,
         )
 
+        patch_file(
+            vk_sched,
+            "recorder_cv.wait(lk, stoken, [this] { return !recorder_queue.empty(); });",
+            "Common::CondvarWait(recorder_cv, lk, stoken, [this] { return !recorder_queue.empty(); });",
+            "polyfill CondvarWait recorder_cv",
+            applied,
+        )
+        patch_file(
+            vk_sched,
+            "priority_pending_ops_cv.wait(lk, stoken,",
+            "Common::CondvarWait(priority_pending_ops_cv, lk, stoken,",
+            "polyfill CondvarWait priority_pending_ops_cv",
+            applied,
+        )
+
+    # 5b. shadps4/video_core/renderer_vulkan/vk_draw_prep.cpp:
+    #     Use Common::CondvarWait(cv, lk, stop, ...) for AppleClang libc++ polyfill_thread.h.
+    draw_prep = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_draw_prep.cpp"
+    if draw_prep.exists():
+        patch_all_occurrences(
+            draw_prep,
+            "cv.wait(lk, stop,",
+            "Common::CondvarWait(cv, lk, stop,",
+            "polyfill CondvarWait cv",
+            applied,
+        )
+
+    # 5c. shadps4/core/libraries/videoout/driver.cpp:
+    #     Use Common::CondvarWait(swap_cv, lock, token, ...) for AppleClang libc++ polyfill_thread.h.
+    vo_driver = gpu_dir / "shadps4" / "core" / "libraries" / "videoout" / "driver.cpp"
+    if vo_driver.exists():
+        patch_file(
+            vo_driver,
+            "if (!swap_cv.wait(lock, token, [this] { return !swap_queue.empty(); })) {\n"
+            "                return;\n"
+            "            }",
+            "Common::CondvarWait(swap_cv, lock, token, [this] { return !swap_queue.empty(); });\n"
+            "            if (token.stop_requested() && swap_queue.empty()) {\n"
+            "                return;\n"
+            "            }",
+            "polyfill CondvarWait swap_cv",
+            applied,
+        )
+
     # 6. shadps4/video_core/renderer_vulkan/vk_bind_helper.h:
     #    guard <x86intrin.h>, ARM64 yield pause, Common::FencedRDTSC().
     bind_helper = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_bind_helper.h"
