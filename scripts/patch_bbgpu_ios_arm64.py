@@ -230,6 +230,92 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             applied,
         )
 
+    # 3c. shim/common/logging/log.cpp & shim/common/assert.cpp:
+    #     Mirror all shadPS4 GPU logs & assertions into Bloodborne-iOS Diagnostico.log
+    #     so every Vulkan/MoltenVK warning, error, or ASSERT_MSG is visible on-device.
+    log_cpp = gpu_dir / "shim" / "common" / "logging" / "log.cpp"
+    if log_cpp.exists():
+        patch_file(
+            log_cpp,
+            '#include "common/logging/log.h"',
+            '#include "common/logging/log.h"\n'
+            '#if defined(BBIOS_TARGET_IOS)\n'
+            'extern "C" void bbios_guest_boot_log(const char* line);\n'
+            '#endif',
+            "declare bbios_guest_boot_log in log.cpp",
+            applied,
+        )
+        patch_file(
+            log_cpp,
+            "    std::fprintf(stderr, \"GPU [%.*s] <%s> %s:%d %s: %s\\n\", int(log_class.size()), log_class.data(),\n"
+            "                 names[int(level)], base ? base + 1 : file, line, function, message.c_str());",
+            "    std::fprintf(stderr, \"GPU [%.*s] <%s> %s:%d %s: %s\\n\", int(log_class.size()), log_class.data(),\n"
+            "                 names[int(level)], base ? base + 1 : file, line, function, message.c_str());\n"
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            "    if (level >= Level::warn) {\n"
+            "        const std::string line_msg = fmt::format(\"GPU [{}] <{}> {}:{} {}: {}\",\n"
+            "            log_class, names[int(level)], base ? base + 1 : file, line, function, message);\n"
+            "        bbios_guest_boot_log(line_msg.c_str());\n"
+            "    }\n"
+            "#endif",
+            "mirror GPU logs to Diagnostico.log on iOS",
+            applied,
+        )
+
+    assert_cpp = gpu_dir / "shim" / "common" / "assert.cpp"
+    if assert_cpp.exists():
+        patch_file(
+            assert_cpp,
+            '#include "common/logging/log.h"',
+            '#include "common/logging/log.h"\n'
+            '#if defined(BBIOS_TARGET_IOS)\n'
+            'extern "C" void bbios_guest_boot_log(const char* line);\n'
+            '#endif',
+            "declare bbios_guest_boot_log in assert.cpp",
+            applied,
+        )
+        patch_file(
+            assert_cpp,
+            '    std::fputs("STOP: GPU library assertion failed (see GPU log above)\\n", stderr);',
+            '#if defined(BBIOS_TARGET_IOS)\n'
+            '    bbios_guest_boot_log("STOP: GPU library assertion failed (exit 23)");\n'
+            '#endif\n'
+            '    std::fputs("STOP: GPU library assertion failed (see GPU log above)\\n", stderr);',
+            "mirror GPU assert stop to Diagnostico.log on iOS",
+            applied,
+        )
+
+    # 3d. shadps4/video_core/renderer_vulkan/vk_instance.cpp:
+    #     On MoltenVK iOS, log robustness2 feature gaps as warnings instead of hard-exiting.
+    vk_inst = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_instance.cpp"
+    if vk_inst.exists():
+        patch_file(
+            vk_inst,
+            "    ASSERT_MSG(robustness2_features.robustBufferAccess2,\n"
+            '               "Required Vulkan feature unavailable: robustBufferAccess2");\n'
+            "    ASSERT_MSG(robustness2_features.robustImageAccess2,\n"
+            '               "Required Vulkan feature unavailable: robustImageAccess2");\n'
+            "    ASSERT_MSG(robustness2_features.nullDescriptor,\n"
+            '               "Required Vulkan feature unavailable: nullDescriptor");',
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            "    if (!robustness2_features.robustBufferAccess2)\n"
+            '        LOG_WARNING(Render_Vulkan, "iOS MoltenVK: robustBufferAccess2 unavailable");\n'
+            "    if (!robustness2_features.robustImageAccess2)\n"
+            '        LOG_WARNING(Render_Vulkan, "iOS MoltenVK: robustImageAccess2 unavailable");\n'
+            "    if (!robustness2_features.nullDescriptor)\n"
+            '        LOG_WARNING(Render_Vulkan, "iOS MoltenVK: nullDescriptor unavailable");\n'
+            "#else\n"
+            "    ASSERT_MSG(robustness2_features.robustBufferAccess2,\n"
+            '               "Required Vulkan feature unavailable: robustBufferAccess2");\n'
+            "    ASSERT_MSG(robustness2_features.robustImageAccess2,\n"
+            '               "Required Vulkan feature unavailable: robustImageAccess2");\n'
+            "    ASSERT_MSG(robustness2_features.nullDescriptor,\n"
+            '               "Required Vulkan feature unavailable: nullDescriptor");\n'
+            "#endif",
+            "relax robustness2 asserts on iOS MoltenVK",
+            applied,
+        )
+
     # 4. shadps4/common/thread.cpp: TargetConditionals + ARM64 yield pause helper.
     thread_cpp = gpu_dir / "shadps4" / "common" / "thread.cpp"
     if thread_cpp.exists():

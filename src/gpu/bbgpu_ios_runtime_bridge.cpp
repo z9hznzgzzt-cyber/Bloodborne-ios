@@ -310,6 +310,7 @@ extern "C" int bbios_bbgpu_ios_init(void *ca_metal_layer_bridged,
 
     Core::Emulator::FillElfInfo(cfg);
 
+    bbios_guest_boot_log("MoltenVK/bbgpu | etapa 1: configurando WindowSDL sobre CAMetalLayer");
     if (!g_window) {
         g_window = new Frontend::WindowSDL(cfg.width, cfg.height, cfg.title);
     }
@@ -317,8 +318,11 @@ extern "C" int bbios_bbgpu_ios_init(void *ca_metal_layer_bridged,
     Libraries::Kernel::StartKernelService();
 
     Core::Loader::SymbolsResolver resolver;
+    bbios_guest_boot_log("MoltenVK/bbgpu | etapa 2: Libraries::GnmDriver::RegisterLib (Vulkan Instance/Device/Presenter)");
     Libraries::GnmDriver::RegisterLib(&resolver);
+    bbios_guest_boot_log("MoltenVK/bbgpu | etapa 3: Libraries::VideoOut::RegisterLib");
     Libraries::VideoOut::RegisterLib(&resolver);
+    bbios_guest_boot_log("MoltenVK/bbgpu | etapa 4: Libraries::Kernel::RegisterEventQueue");
     Libraries::Kernel::RegisterEventQueue(&resolver);
 
     g_bbgpu_active.store(true, std::memory_order_release);
