@@ -127,6 +127,7 @@ fi
 echo "  Boost headers: ${BOOST_INCLUDE}"
 
 echo "=== [4/6] Patching upstream bloodborne_pc/gpu for iOS ARM64 ==="
+git -C "${BBPC_DIR}" checkout -- gpu/
 python3 "${REPO_ROOT}/scripts/patch_bbgpu_ios_arm64.py" "${BBPC_DIR}/gpu"
 
 echo "=== [5/6] Cross-compiling libbbgpu_ios.a (iphoneos arm64, -fno-fast-math) ==="
