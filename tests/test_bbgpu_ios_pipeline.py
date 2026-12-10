@@ -30,8 +30,8 @@ class TestBbGpuIosPipeline(unittest.TestCase):
 
         setup_sh = (REPO_ROOT / "scripts" / "setup_ios_moltenvk.sh").read_text(encoding="utf-8")
         self.assertIn("MoltenVK.xcframework", setup_sh)
-        self.assertIn("MoltenVK-all.tar", setup_sh)
-        self.assertIn("MoltenVK-macos.tar", setup_sh)
+        self.assertIn("MoltenVK-ios.tar", setup_sh)
+        self.assertIn("v1.4.2", setup_sh)
         self.assertNotIn("BOOST_VERSION", setup_sh)
         self.assertIn("patch_bbgpu_ios_arm64.py", setup_sh)
         self.assertIn("bbgpu_ios", setup_sh)

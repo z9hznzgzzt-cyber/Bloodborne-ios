@@ -24,7 +24,7 @@ DEPS_DIR="${EXT_DIR}/ios-deps"
 BBPC_DIR="${EXT_DIR}/bloodborne_pc"
 BUILD_DIR="${REPO_ROOT}/build/bbgpu-ios"
 
-MOLTENVK_VERSION="${MOLTENVK_VERSION:-v1.2.11}"
+MOLTENVK_VERSION="${MOLTENVK_VERSION:-v1.4.2}"
 VULKAN_HEADERS_TAG="${VULKAN_HEADERS_TAG:-v1.4.304}"
 FMT_TAG="${FMT_TAG:-11.1.4}"
 ROBIN_MAP_TAG="${ROBIN_MAP_TAG:-v1.3.0}"
@@ -64,13 +64,14 @@ if [ ! -d "${MVK_DIR}/MoltenVK.xcframework" ]; then
   echo "  Downloading MoltenVK ${MOLTENVK_VERSION}..."
   mkdir -p "${MVK_DIR}"
   MVK_TAR="${DEPS_DIR}/MoltenVK.tar"
-  if ! curl -fL "https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-all.tar" -o "${MVK_TAR}"; then
-    echo "  MoltenVK-all.tar unavailable for ${MOLTENVK_VERSION}, falling back to MoltenVK-macos.tar..."
-    curl -fL "https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-macos.tar" -o "${MVK_TAR}"
-  fi
+  curl -fL "https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_VERSION}/MoltenVK-ios.tar" -o "${MVK_TAR}"
   tar -xf "${MVK_TAR}" -C "${MVK_DIR}"
   # Normalize path so MoltenVK.xcframework is directly under external/ios-deps/MoltenVK/
-  FOUND_XCFW="$(find "${MVK_DIR}" -maxdepth 4 -type d -name 'MoltenVK.xcframework' | head -n 1)"
+  # (release ships both static/ and dynamic/ variants; prefer the static one, embed: false).
+  FOUND_XCFW="$(find "${MVK_DIR}" -maxdepth 6 -type d -name 'MoltenVK.xcframework' | sort | grep '/static/' | head -n 1 || true)"
+  if [ -z "${FOUND_XCFW}" ]; then
+    FOUND_XCFW="$(find "${MVK_DIR}" -maxdepth 6 -type d -name 'MoltenVK.xcframework' | sort | head -n 1)"
+  fi
   if [ -z "${FOUND_XCFW}" ]; then
     echo "ERROR: MoltenVK.xcframework not found inside downloaded archive."
     exit 1
