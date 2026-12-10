@@ -127,7 +127,11 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
         patch_file(
             vk_plat,
             "#include <mach-o/dyld.h>",
-            "#include <mach-o/dyld.h>\n#include <TargetConditionals.h>",
+            "#include <mach-o/dyld.h>\n"
+            "#include <TargetConditionals.h>\n"
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            'extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance, const char*);\n'
+            "#endif",
             "TargetConditionals include",
             applied,
         )
@@ -151,9 +155,8 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
             '        dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));',
             "#if defined(BBIOS_TARGET_IOS)\n"
-            '    extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char*);\n'
-            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
-            "        static_cast<PFN_vkGetInstanceProcAddr>(&::vkGetInstanceProcAddr));\n"
+            "    PFN_vkGetInstanceProcAddr gipa = &::vkGetInstanceProcAddr;\n"
+            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(gipa);\n"
             "#else\n"
             "    static vk::detail::DynamicLoader dl;\n"
             "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"

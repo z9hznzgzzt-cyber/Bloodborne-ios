@@ -157,7 +157,7 @@ class TestBbGpuIosPipeline(unittest.TestCase):
             plat_txt = (gpu / "shadps4" / "video_core" / "renderer_vulkan" / "vk_platform.cpp").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("static_cast<PFN_vkGetInstanceProcAddr>(&::vkGetInstanceProcAddr)", plat_txt)
+            self.assertIn("PFN_vkGetInstanceProcAddr gipa = &::vkGetInstanceProcAddr;", plat_txt)
             self.assertIn("VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME", plat_txt)
             self.assertIn("vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR", plat_txt)
 
