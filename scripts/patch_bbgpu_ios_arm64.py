@@ -315,6 +315,14 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             "relax robustness2 asserts on iOS MoltenVK",
             applied,
         )
+        for feature in ("robustBufferAccess2", "robustImageAccess2", "nullDescriptor"):
+            patch_file(
+                vk_inst,
+                f"            .{feature} = true,",
+                f"            .{feature} = robustness2_features.{feature},",
+                f"request {feature} only when supported",
+                applied,
+            )
 
     # 4. shadps4/common/thread.cpp: TargetConditionals + ARM64 yield pause helper.
     thread_cpp = gpu_dir / "shadps4" / "common" / "thread.cpp"
