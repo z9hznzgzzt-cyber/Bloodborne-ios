@@ -55,6 +55,7 @@ if [ ! -d "${BBPC_DIR}/gpu" ]; then
 else
   echo "  Already present at ${BBPC_DIR}"
 fi
+git -C "${BBPC_DIR}" submodule update --init --depth 1 gpu/third_party/miniz gpu/third_party/magic_enum
 
 echo "=== [3/6] Fetching iOS ARM64 GPU dependencies into external/ios-deps/ ==="
 
