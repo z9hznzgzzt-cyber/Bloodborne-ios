@@ -230,24 +230,21 @@ class TestIosBuildAndAppConfig(unittest.TestCase):
             self.assertNotIn("\t", project_txt)
 
     def test_github_workflow_ci_pipeline_structure(self) -> None:
-        wf_path = REPO_ROOT / ".github" / "workflows" / "build-ios-ipa.yml"
+        wf_path = REPO_ROOT / ".github" / "workflows" / "build-bbgpu-ios.yml"
         wf_txt = wf_path.read_text(encoding="utf-8")
 
-        self.assertIn("patch_upstream_gpu.py", wf_txt)
-        self.assertIn("sync_upstream_v1986.py", wf_txt)
-        self.assertIn('unittest discover -s tests -p "test_*.py"', wf_txt)
-        self.assertIn("-DBBIOS_AOT_ONLY=", wf_txt)
-        self.assertIn("-DBBIOS_AOT_SHARDS_DIR=", wf_txt)
-        self.assertIn("generated/aot", wf_txt)
-        self.assertIn("xcodegen generate", wf_txt)
-        self.assertIn("Bloodborne-iOS-unsigned.ipa", wf_txt)
+        self.assertIn("unittest discover -s tests", wf_txt)
+        self.assertIn("scripts/setup_ios_moltenvk.sh", wf_txt)
+        self.assertIn("xcodegen generate --spec project_bbgpu_ios.yml", wf_txt)
+        self.assertIn("Bloodborne-iOS-bbgpu-unsigned.ipa", wf_txt)
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", wf_txt)
 
         try:
             import yaml  # type: ignore
 
             parsed = yaml.safe_load(wf_txt)
-            self.assertIn("build-ipa", parsed["jobs"])
-            steps = parsed["jobs"]["build-ipa"]["steps"]
+            self.assertIn("bbgpu-ipa", parsed["jobs"])
+            steps = parsed["jobs"]["bbgpu-ipa"]["steps"]
             self.assertGreaterEqual(len(steps), 6)
         except ImportError:
             self.assertNotIn("\t", wf_txt)

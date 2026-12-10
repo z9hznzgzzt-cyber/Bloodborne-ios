@@ -1,0 +1,87 @@
+name: Build Bloodborne iOS Path B (shadPS4 + MoltenVK)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-bbgpu-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bbgpu-ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify portable runtime (unit tests)
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -q
+
+      - name: Install toolchain
+        run: |
+          xcodebuild -version
+          brew install cmake ninja glslang boost xcodegen
+
+      - name: Cache iOS GPU dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            external/ios-deps
+            external/bloodborne_pc
+          key: bbgpu-deps-${{ hashFiles('scripts/setup_ios_moltenvk.sh') }}
+
+      - name: Build libbbgpu_ios.a (shadPS4 video_core + MoltenVK)
+        run: |
+          set -o pipefail
+          chmod +x scripts/setup_ios_moltenvk.sh
+          ./scripts/setup_ios_moltenvk.sh 2>&1 | tee setup-bbgpu.log
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodegen generate --spec project_bbgpu_ios.yml
+          xcodebuild -project BloodborneiOS.xcodeproj -scheme BloodborneiOS \
+            -configuration Release -sdk iphoneos -arch arm64 \
+            -derivedDataPath build-bbgpu CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build 2>&1 | tee xcodebuild-bbgpu.log
+
+      - name: Verify and package IPA
+        run: |
+          set -euo pipefail
+          app=build-bbgpu/Build/Products/Release-iphoneos/BloodborneiOS.app
+          test -d "$app"
+          test "$(lipo -archs "$app/BloodborneiOS")" = arm64
+          if find "$app" \( -name eboot.bin -o -name games -o -name dvdroot_ps4 -o -name param.sfo -o -name 'aot_shard_*' -o -name DiagnosticoMetal -o -name '*.spv' -o -name '*.pkg' -o -name Diagnostico.log \) -print | grep -q .; then
+            echo "Unexpected game-derived files in the app bundle"
+            exit 1
+          fi
+          rm -rf Payload Bloodborne-iOS-bbgpu-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qr Bloodborne-iOS-bbgpu-unsigned.ipa Payload
+          printf '%s\n' "$GITHUB_SHA" > build-commit.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bloodborne-iOS-bbgpu
+          path: |
+            Bloodborne-iOS-bbgpu-unsigned.ipa
+            build-commit.txt
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bbgpu-build-logs
+          path: |
+            setup-bbgpu.log
+            xcodebuild-bbgpu.log
+            build/bbgpu-ios/CMakeFiles/CMakeError.log
+            build/bbgpu-ios/CMakeFiles/CMakeOutput.log
+          if-no-files-found: ignore
