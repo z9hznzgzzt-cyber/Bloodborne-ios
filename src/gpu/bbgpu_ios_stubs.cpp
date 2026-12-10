@@ -57,6 +57,8 @@ TemporalUpscaler::TemporalUpscaler(const Instance &instance_, Scheduler &schedul
     : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
       runtime{runtime_}, camera_motion{camera_motion_}, scene_targets{scene_targets_} {}
 
+struct Fsr4Upscaler::Impl {};
+Fsr4Upscaler::~Fsr4Upscaler() = default;
 TemporalUpscaler::~TemporalUpscaler() = default;
 
 void TemporalUpscaler::OnSceneColor(VideoCore::ImageId) {}
