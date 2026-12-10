@@ -465,7 +465,13 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
                 stub + txt + "\n#endif // BBIOS_TARGET_IOS\n", encoding="utf-8", newline="\n"
             )
             applied.append("iOS ARM64 bbport_hang stub -> bbport_hang.cpp")
-
+    patch_file(
+        gpu_dir / "shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp",
+        "HashCombine(hash, idx)",
+        "HashCombine(static_cast<u64>(hash), static_cast<u64>(idx))",
+        "Use 64-bit pipeline cache hash on iOS ARM64",
+        applied,
+    )
     # 13. shim/bbport_frame_rate.cpp: guard x86_64 live binary patch with BbFrameRate::*.
     fr_cpp = gpu_dir / "shim" / "bbport_frame_rate.cpp"
     if fr_cpp.exists():
