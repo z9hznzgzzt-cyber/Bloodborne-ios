@@ -151,7 +151,9 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
             '        dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));',
             "#if defined(BBIOS_TARGET_IOS)\n"
-            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(&vkGetInstanceProcAddr);\n"
+            '    extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char*);\n'
+            "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
+            "        static_cast<PFN_vkGetInstanceProcAddr>(&::vkGetInstanceProcAddr));\n"
             "#else\n"
             "    static vk::detail::DynamicLoader dl;\n"
             "    VULKAN_HPP_DEFAULT_DISPATCHER.init(\n"
@@ -305,6 +307,18 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             )
         patch_all_occurrences(
             vk_rast, "__rdtsc()", "Common::FencedRDTSC()", "Common::FencedRDTSC", applied
+        )
+        patch_file(
+            vk_rast,
+            "    return tid == liverpool->GetGpuCommandProcessorThreadId();",
+            "#if defined(__linux__) || defined(_WIN32)\n"
+            "    return tid == liverpool->GetGpuCommandProcessorThreadId();\n"
+            "#else\n"
+            "    (void)tid;\n"
+            "    return false;\n"
+            "#endif",
+            "Apple IsGpuSideThreadId guard",
+            applied,
         )
 
     # 8b. shadps4/video_core/amdgpu/liverpool.cpp:
