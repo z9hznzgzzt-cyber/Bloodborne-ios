@@ -119,7 +119,59 @@ def patch_gpu_tree(gpu_dir: pathlib.Path) -> list[str]:
             sig_ctx.write_text(txt, encoding="utf-8", newline="\n")
             applied.append("iOS signal_context stub -> signal_context.cpp")
 
-    # 3. shadps4/video_core/renderer_vulkan/vk_platform.cpp:
+    # 3. shadps4/common/path_util.cpp:
+    #    Avoid throwing std::filesystem::filesystem_error inside pre-main static initializer
+    #    UserPaths on iOS sandbox (where current_path() is '/' and Library/Application Support
+    #    may not exist yet, causing create_directory() to abort inside dyld callInitializer).
+    path_util_cpp = gpu_dir / "shadps4" / "common" / "path_util.cpp"
+    if path_util_cpp.exists():
+        patch_file(
+            path_util_cpp,
+            "    const char* port_dir = std::getenv(\"BB_GPU_USER_DIR\");\n"
+            "    auto user_dir = port_dir ? std::filesystem::path(port_dir) : std::filesystem::current_path() / PORTABLE_DIR;\n"
+            "    if (!std::filesystem::exists(user_dir)) {\n"
+            "        // If it doesn't exist, use the standard path for the platform instead.\n"
+            "        // NOTE: On Windows we currently just create the portable directory instead.\n"
+            "#ifdef __APPLE__\n"
+            "        user_dir =\n"
+            "            std::filesystem::path(getenv(\"HOME\")) / \"Library\" / \"Application Support\" / \"shadPS4\";",
+            "    std::error_code init_ec;\n"
+            "    const char* port_dir = std::getenv(\"BB_GPU_USER_DIR\");\n"
+            "#if defined(BBIOS_TARGET_IOS)\n"
+            "    const char* ios_home = std::getenv(\"HOME\");\n"
+            "    auto user_dir = port_dir ? std::filesystem::path(port_dir)\n"
+            "                             : (ios_home ? std::filesystem::path(ios_home) / \"Documents\" / \"shadps4_cache\"\n"
+            "                                         : std::filesystem::path(\"/tmp/shadps4_cache\"));\n"
+            "    std::filesystem::create_directories(user_dir, init_ec);\n"
+            "    if (false) {\n"
+            "#else\n"
+            "    auto user_dir = port_dir ? std::filesystem::path(port_dir) : std::filesystem::current_path() / PORTABLE_DIR;\n"
+            "    if (!std::filesystem::exists(user_dir, init_ec)) {\n"
+            "#endif\n"
+            "        // If it doesn't exist, use the standard path for the platform instead.\n"
+            "        // NOTE: On Windows we currently just create the portable directory instead.\n"
+            "#ifdef __APPLE__\n"
+            "        user_dir =\n"
+            "            std::filesystem::path(getenv(\"HOME\")) / \"Library\" / \"Application Support\" / \"shadPS4\";",
+            "iOS sandbox-safe UserPaths pre-main init",
+            applied,
+        )
+        patch_file(
+            path_util_cpp,
+            "    const auto create_path = [&](PathType shad_path, const fs::path& new_path) {\n"
+            "        std::filesystem::create_directory(new_path);\n"
+            "        paths.insert_or_assign(shad_path, new_path);\n"
+            "    };",
+            "    const auto create_path = [&](PathType shad_path, const fs::path& new_path) {\n"
+            "        std::error_code ec;\n"
+            "        std::filesystem::create_directories(new_path, ec);\n"
+            "        paths.insert_or_assign(shad_path, new_path);\n"
+            "    };",
+            "non-throwing create_directories in UserPaths",
+            applied,
+        )
+
+    # 3b. shadps4/video_core/renderer_vulkan/vk_platform.cpp:
     #    direct MoltenVK dispatch (no DynamicLoader dlopen), VK_KHR_portability_enumeration,
     #    and vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR on iOS.
     vk_plat = gpu_dir / "shadps4" / "video_core" / "renderer_vulkan" / "vk_platform.cpp"
